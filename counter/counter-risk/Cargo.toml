@@ -1,0 +1,9 @@
+[package]
+name = "counter-risk"
+description = "柜台内联前置校验：字段/涨跌停/资金/持仓/停牌/频率六项（M4b，fail-closed）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+counter-ledger = { path = "../counter-ledger" }

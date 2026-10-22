@@ -1,0 +1,5 @@
+# 走系统 git CLI 拉 git 依赖（libgit2 不认 git config 的 url.insteadOf 改写）：
+# - 本机：https 凭证走 osxkeychain（或 ~/.gitconfig 里 insteadOf 改写到 SSH）
+# - CI：私有 fcp / fbsdk 仓库需 rust-ci 里的 XC_READ_TOKEN 改写步骤，匿名拉取会 404
+[net]
+git-fetch-with-cli = true

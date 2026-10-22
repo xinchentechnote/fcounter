@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "hft-infra",
+    "fbsdk-interop",
+    "counter/counter-core",
+    "counter/counter-app",
+    "counter/counter-gw-mock",
+    "counter/counter-gw-sse",
+    "counter/counter-gw-szse",
+    "counter/counter-ingress",
+    "counter/counter-ledger",
+    "counter/counter-risk",
+    "counter/counter-wal",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+lto = true
+codegen-units = 1

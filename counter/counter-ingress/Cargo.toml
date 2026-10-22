@@ -1,0 +1,16 @@
+[package]
+name = "counter-ingress"
+description = "柜台 SDK 接入层（FB-SDK 服务端会话/认证/协商/回报下发）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fcp-proto = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }
+flexbin = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }
+counter-core = { path = "../counter-core" }
+hft-infra = { path = "../../hft-infra" }
+
+[dev-dependencies]
+counter-gw-mock = { path = "../counter-gw-mock" }
+counter-gw-sse = { path = "../counter-gw-sse" }

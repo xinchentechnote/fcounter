@@ -1,0 +1,8 @@
+[package]
+name = "counter-ledger"
+description = "柜台资金/持仓记账：预冻结/释放/轧差、T+1 可卖、加权平均成本价、浮动盈亏（M4c）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

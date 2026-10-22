@@ -1,0 +1,13 @@
+[package]
+name = "counter-core"
+description = "极速柜台订单核心（M1：管道事件与 Core 线程循环骨架）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hft-infra = { path = "../../hft-infra" }
+fcp-proto = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }
+counter-ledger = { path = "../counter-ledger" }
+counter-risk = { path = "../counter-risk" }
+counter-wal = { path = "../counter-wal" }

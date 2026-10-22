@@ -1,0 +1,20 @@
+[package]
+name = "fbsdk-interop"
+description = "SDK ↔ 柜台互测集成测试（fbsdk git 依赖 × counter 组件；测试原属 fbsdk-rt/ffi，2026-10 随 SDK 拆分迁入）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+# SDK（git tag，私有仓库 xinchentechnote/fbsdk）
+fbsdk-rt = { git = "https://github.com/xinchentechnote/fbsdk.git", tag = "v0.3.0" }
+fbsdk-ffi = { git = "https://github.com/xinchentechnote/fbsdk.git", tag = "v0.3.0" }
+fcp-proto = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }
+flexbin = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }
+counter-gw-mock = { path = "../counter/counter-gw-mock" }
+counter-gw-sse = { path = "../counter/counter-gw-sse" }
+counter-ingress = { path = "../counter/counter-ingress" }
+counter-core = { path = "../counter/counter-core" }
+counter-risk = { path = "../counter/counter-risk" }
+hft-infra = { path = "../hft-infra" }

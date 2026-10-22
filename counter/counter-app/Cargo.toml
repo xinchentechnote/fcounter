@@ -1,0 +1,29 @@
+[package]
+name = "counter-app"
+description = "极速柜台进程组装：配置/信号/线程编排（M4：真实 ingress/core/gw 组装）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "counter-app"
+path = "src/main.rs"
+
+[dependencies]
+counter-core = { path = "../counter-core" }
+counter-ingress = { path = "../counter-ingress" }
+counter-gw-sse = { path = "../counter-gw-sse" }
+counter-gw-szse = { path = "../counter-gw-szse" }
+counter-risk = { path = "../counter-risk" }
+counter-ledger = { path = "../counter-ledger" }
+counter-wal = { path = "../counter-wal" }
+fcp-proto = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }
+flexbin = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }
+hft-infra = { path = "../../hft-infra" }
+
+[dev-dependencies]
+counter-gw-mock = { path = "../counter-gw-mock" }
+fbsdk-rt = { git = "https://github.com/xinchentechnote/fbsdk.git", tag = "v0.3.0" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

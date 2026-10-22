@@ -1,0 +1,12 @@
+[package]
+name = "counter-gw-mock"
+description = "交易所测试桩：可编程受理/成交/拒绝、回报序号连续（M2，故障注入留 M5）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sse-binary = { git = "https://github.com/xinchentechnote/fin-proto-sse-bin-rs.git", tag = "v0.1.0" }
+szse-binary = { git = "https://github.com/xinchentechnote/fin-proto-szse-bin-rs.git", tag = "v0.1.0" }
+binary-codec = { git = "https://github.com/xinchentechnote/fin-proto-runtime-bin-rs.git", tag = "v0.1.0" }
+bytes = "1.10"

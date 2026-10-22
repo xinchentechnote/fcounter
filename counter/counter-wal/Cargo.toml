@@ -1,0 +1,9 @@
+[package]
+name = "counter-wal"
+description = "柜台 WAL：崩溃恢复日志（组提交刷盘/截断恢复/日切归档，M6）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flexbin = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }

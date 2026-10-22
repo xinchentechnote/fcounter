@@ -1,0 +1,16 @@
+[package]
+name = "counter-gw-sse"
+description = "上交所网关：SSE Binary 会话层 + FB-SDK 映射（M2）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fcp-proto = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }
+flexbin = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }
+sse-binary = { git = "https://github.com/xinchentechnote/fin-proto-sse-bin-rs.git", tag = "v0.1.0" }
+binary-codec = { git = "https://github.com/xinchentechnote/fin-proto-runtime-bin-rs.git", tag = "v0.1.0" }
+bytes = "1.10"
+
+[dev-dependencies]
+counter-gw-mock = { path = "../counter-gw-mock" }

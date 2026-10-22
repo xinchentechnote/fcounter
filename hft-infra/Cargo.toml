@@ -1,0 +1,9 @@
+[package]
+name = "hft-infra"
+description = "极速柜台热路径基础设施：SPSC 环 / 内存池 / TSC 时钟 / CPU 亲和 / 延迟直方图 / SeqLock（counter-design.md §3.2, M0）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

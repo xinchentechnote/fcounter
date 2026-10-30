@@ -7,12 +7,17 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static RELOAD: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_sig: i32) {
     SHUTDOWN.store(true, Ordering::Relaxed);
 }
 
-/// 注册 SIGINT/SIGTERM 处理器（幂等；重复注册返回 Ok）。
+extern "C" fn on_reload(_sig: i32) {
+    RELOAD.store(true, Ordering::Relaxed);
+}
+
+/// 注册 SIGINT/SIGTERM（停机）与 SIGUSR1（风控规则热更）处理器（幂等；重复注册返回 Ok）。
 pub fn install() -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -22,6 +27,9 @@ pub fn install() -> std::io::Result<()> {
                 return Err(std::io::Error::last_os_error());
             }
             if libc::signal(libc::SIGTERM, on_signal as libc::sighandler_t) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::signal(libc::SIGUSR1, on_reload as libc::sighandler_t) == libc::SIG_ERR {
                 return Err(std::io::Error::last_os_error());
             }
         }
@@ -40,6 +48,12 @@ pub fn install() -> std::io::Result<()> {
 #[inline]
 pub fn requested() -> bool {
     SHUTDOWN.load(Ordering::Relaxed)
+}
+
+/// 是否已请求风控规则热更（SIGUSR1；取走并复位）。
+#[inline]
+pub fn take_reload_request() -> bool {
+    RELOAD.swap(false, Ordering::AcqRel)
 }
 
 /// 直接置位（测试与编程式停机）。

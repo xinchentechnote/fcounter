@@ -1,0 +1,53 @@
+# counter-app 配置示例（INI 子集；默认值见 counter-app/src/config.rs）
+# 启动：counter-app --config configs/counter.conf.example
+
+[app]
+# 运行时长（ms）；0 = 服务模式，直至 Ctrl-C
+duration_ms = 0
+print_interval_ms = 5000
+ring_pow2 = 10
+
+# 绑核（Linux 有效；macOS/ARM 尽力而为）
+#pin.core = 2
+#pin.gw = 3
+
+[ingress]
+bind = 127.0.0.1:9100
+# 账户绑定表：id:market:code[,...]（1=沪 2=深）
+bindings = 1:1:A123456789
+
+[gw]
+exchange = sse
+addr = 127.0.0.1:9010
+# trade_date = 20261030
+account = 10002
+biz_pbu = 00001
+heart_bt_int = 30
+
+[core]
+initial_cash = 1000000000000
+# 柜台自保护限频（0 = 不限）
+rate_per_sec = 0
+rate_burst = 1024
+# 证券静态表：id:tick:lot:limit_up:limit_down:status[,...]（定点 -4；缺项证券 fail-closed 拒绝）
+securities = 600519:100:100:18700000:15300000:0,600000:100:100:11000000:900000:0
+
+[wal]
+path = data/counter.wal
+flush_interval_ms = 20
+
+# ---- 策略风控（内嵌 omni-rt-engine，见 counter-risk-adapter）----
+# 是否内嵌由两层配置控制：
+#   构建层：cargo build --features risk-engine（默认构建不含引擎，不拉 omni-rt-engine）
+#   运行层：本节 mode
+# 不匹配即启动 fail-fast：mode=shadow|enforce 但二进制无引擎 → 进程退出。
+[risk]
+# off = 不启用（两种构建形态均可）；shadow = 双跑观察（引擎决策只计数不拒单）；
+# enforce = 引擎 Block 落地为拒单（拒绝码 0x0006）
+mode = off
+# 规则包路径（TOML；mode != off 时必配，加载失败进程退出 fail-fast）
+# package = configs/risk-package.example.toml
+# 单次评估预算（微秒；引擎 L1 门限 30μs，超限按 fail_closed 收口）
+budget_us = 30
+# 预算超限收口：true = 拒绝（拒绝码 0x0007，fail-closed）；false = 放行 + 计数
+fail_closed = true

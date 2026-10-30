@@ -9,12 +9,20 @@ license.workspace = true
 name = "counter-app"
 path = "src/main.rs"
 
+[features]
+# 默认不内嵌风控引擎（二进制不含 omni-rt-engine 代码，构建无需访问该私有仓）。
+# 内嵌构建：cargo build --release --features risk-engine；
+# 运行期再由 [risk] mode = shadow|enforce 控制启用（mode≠off 而二进制无引擎 → 启动 fail-fast）。
+default = []
+risk-engine = ["dep:counter-risk-adapter"]
+
 [dependencies]
 counter-core = { path = "../counter-core" }
 counter-ingress = { path = "../counter-ingress" }
 counter-gw-sse = { path = "../counter-gw-sse" }
 counter-gw-szse = { path = "../counter-gw-szse" }
 counter-risk = { path = "../counter-risk" }
+counter-risk-adapter = { path = "../counter-risk-adapter", optional = true }
 counter-ledger = { path = "../counter-ledger" }
 counter-wal = { path = "../counter-wal" }
 fcp-proto = { git = "https://github.com/xinchentechnote/fcp.git", tag = "v0.3.0" }
@@ -24,6 +32,11 @@ hft-infra = { path = "../../hft-infra" }
 [dev-dependencies]
 counter-gw-mock = { path = "../counter-gw-mock" }
 fbsdk-rt = { git = "https://github.com/xinchentechnote/fbsdk.git", tag = "v0.3.0" }
+
+# 风控端到端验收依赖内嵌引擎
+[[test]]
+name = "risk_loop"
+required-features = ["risk-engine"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

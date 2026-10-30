@@ -8,6 +8,7 @@
 //!   本就可安全丢弃；已受理订单以交易所回报分区同步校正（§7.1 步骤②③，M6 后联调）
 
 use crate::order::OrderManager;
+use counter_risk::stage::PreTradeRisk;
 use counter_risk::SecurityStatic;
 use counter_wal::WalRecord;
 
@@ -15,13 +16,19 @@ use counter_wal::WalRecord;
 ///
 /// `securities`/`rate_per_sec`/`burst` 来自配置（非持久化状态）；
 /// 初始资金为 0——由 WAL 中的 `Deposit` 记录恢复。
+/// `strategy` 为策略风控阶段（内嵌引擎）：重放期间经钩子回灌成交窗口与在途簿，
+/// 恢复完成后引擎状态与崩溃前一致。
 pub fn rebuild(
     securities: Vec<Option<SecurityStatic>>,
     rate_per_sec: u32,
     burst: u32,
     records: &[WalRecord],
+    strategy: Option<Box<dyn PreTradeRisk>>,
 ) -> OrderManager {
     let mut om = OrderManager::new(securities, 0, rate_per_sec, burst);
+    if let Some(s) = strategy {
+        om.with_strategy(s);
+    }
     for r in records {
         apply(&mut om, r);
     }

@@ -39,6 +39,7 @@ use counter_ingress::{
     AccountSnapshot, IngressHandler, IngressServer, OrderSnapshot, PositionSnapshot, Report,
     TradeSnapshot,
 };
+use counter_risk::stage::RiskStageStats;
 use counter_wal::{WalRecord, WalWriter};
 use fcp_proto::business::new_order_single::NewOrderSingle;
 use fcp_proto::business::order_cancel::OrderCancel;
@@ -96,13 +97,16 @@ const QUERIES_PER_ITER: usize = 8;
 
 // ---------------------------------------------------------------- Ingress 适配
 
-/// ingress → core 的 SPSC 生产者（实现 counter-ingress 回调）。
+/// ingress → ingest 的有界 MPSC（多连接线程生产、单一 ingest 线程消费）。
 ///
-/// `Clone`：§3.8 v1 每连接一个 ingress 线程，各连接持有克隆（seq 计数共享，
-/// PipeEvent.seq 全局唯一）。
+/// 契约（hft-infra SpscRing 单生产者）：**req 环只允许 ingest 线程 push**——
+/// 历史实现由各连接线程直接 push 共享环，多连接下是对称索引的数据竞争；
+/// 现各连接线程推入本通道，由 [`ingest_loop`] 作为环的唯一生产者串行入环。
 #[derive(Clone)]
 pub struct IngressPipe {
-    pub rings: Arc<PipelineRings>,
+    /// 申报向有界通道（容量 = 环容量；满 = core 慢，自旋等待不丢申报）
+    pub req_tx: std::sync::mpsc::SyncSender<PipeEvent>,
+    /// seq 计数（多连接共享，原子分配保证全局唯一）
     pub seq: Arc<std::sync::atomic::AtomicU64>,
     /// 查询请求通道（→ core）
     pub qtx: std::sync::mpsc::Sender<QueryReq>,
@@ -120,6 +124,13 @@ impl IngressPipe {
         }
         rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
     }
+
+    /// 申报入通道（背压：满即自旋——慢消费者阻塞 ingress，不丢申报）。
+    fn submit(&self, ev: PipeEvent) {
+        while self.req_tx.try_send(ev).is_err() && !SHUTDOWN.load(Ordering::Relaxed) {
+            std::hint::spin_loop();
+        }
+    }
 }
 
 impl IngressHandler for IngressPipe {
@@ -135,10 +146,7 @@ impl IngressHandler for IngressPipe {
             req: ReqPayload::Nos(order),
             ..PipeEvent::default()
         };
-        // 背压：环满自旋（慢消费者阻塞 ingress，不丢申报）
-        while !self.rings.req.push(ev) && !SHUTDOWN.load(Ordering::Relaxed) {
-            std::hint::spin_loop();
-        }
+        self.submit(ev);
     }
 
     fn on_cancel(&mut self, cancel: OrderCancel) {
@@ -153,9 +161,7 @@ impl IngressHandler for IngressPipe {
             req: ReqPayload::Cancel(cancel),
             ..PipeEvent::default()
         };
-        while !self.rings.req.push(ev) && !SHUTDOWN.load(Ordering::Relaxed) {
-            std::hint::spin_loop();
-        }
+        self.submit(ev);
     }
 
     fn query_account(&mut self, account_id: u32) -> Vec<AccountSnapshot> {
@@ -180,6 +186,55 @@ impl IngressHandler for IngressPipe {
             exec_id,
             resp,
         })
+    }
+}
+
+/// 管理指令（冷路径：控制面 → core 事件边界执行）。
+pub enum AdminReq {
+    /// 热更策略风控规则包（path 空 = 用适配器默认路径；加载失败保旧包）
+    ReloadRisk {
+        /// 规则包路径（空 = 默认）
+        path: String,
+        /// 应答通道
+        resp: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+}
+
+/// 每轮循环处理管理指令上限（冷路径不挤占热路径）。
+const ADMIN_PER_ITER: usize = 4;
+
+/// **单一 ingest 线程**：MPSC 排空 → req 环唯一生产者。
+///
+/// 终结协议：本线程退出时置 `producer_done`（通道排空后 core 才承诺 gw）——
+/// 停机顺序：主线程置 SHUTDOWN → 连接线程停止投递 → 通道排空 → 置 producer_done。
+/// 返回排空转发的事件数。
+pub fn ingest_loop(
+    rx: std::sync::mpsc::Receiver<PipeEvent>,
+    rings: &PipelineRings,
+    term: &Termination,
+) -> u64 {
+    let mut n = 0u64;
+    loop {
+        match rx.try_recv() {
+            Ok(ev) => {
+                // 环满自旋（原 on_order 语义：不丢申报）
+                while !rings.req.push(ev) && !SHUTDOWN.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+                n += 1;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if SHUTDOWN.load(Ordering::Relaxed) {
+                    term.producer_done.store(true, Ordering::Release);
+                    return n;
+                }
+                std::hint::spin_loop();
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                term.producer_done.store(true, Ordering::Release);
+                return n;
+            }
+        }
     }
 }
 
@@ -556,6 +611,10 @@ pub struct CoreDeps {
     pub wal: Arc<WalWriter>,
     /// 查询请求接收端（M4e 冷路径）
     pub qrx: std::sync::mpsc::Receiver<QueryReq>,
+    /// 管理指令接收端（规则热更等冷路径）
+    pub arx: std::sync::mpsc::Receiver<AdminReq>,
+    /// 策略风控统计（热线程写、冷侧 SeqLock 读）
+    pub risk_live: Arc<SeqLock<RiskStageStats>>,
     /// 本进程市场（快照 market 字段；v1 单市场/进程）
     pub market: fcp_proto::types::Market,
 }
@@ -574,6 +633,8 @@ pub fn core_loop_real(
         om,
         wal,
         qrx,
+        arx,
+        risk_live,
         market,
     } = deps;
     let (producer_done, to_gw_done, gw_rep_done) =
@@ -591,6 +652,39 @@ pub fn core_loop_real(
             match qrx.try_recv() {
                 Ok(req) => answer_query(om, *market, req),
                 Err(_) => break,
+            }
+        }
+
+        // ⓪' 管理指令（冷路径）：规则热更等，core 事件边界执行
+        for _ in 0..ADMIN_PER_ITER {
+            match arx.try_recv() {
+                Ok(AdminReq::ReloadRisk { path, resp }) => {
+                    let r = match om.strategy_mut() {
+                        Some(s) => s.reload(&path),
+                        None => Err("策略风控未启用".into()),
+                    };
+                    match &r {
+                        Ok(()) => logln!("[risk] 规则热更成功（{}）", display_path(&path)),
+                        Err(e) => logln!(
+                            "[risk] 规则热更失败，保留旧包（{}）：{e}",
+                            display_path(&path)
+                        ),
+                    }
+                    let _ = resp.send(r);
+                }
+                Err(_) => break,
+            }
+        }
+
+        // ⓪'' 策略风控指令排空（引擎规则产出；v1 记日志，批量撤单编排待接）
+        if let Some(s) = om.strategy_mut() {
+            for d in s.take_directives() {
+                logln!(
+                    "[risk] 引擎指令：kind={} target={} ttl={}s",
+                    d.kind,
+                    d.target,
+                    d.ttl_s
+                );
             }
         }
 
@@ -718,12 +812,14 @@ pub fn core_loop_real(
         // ④ 终局：gw 回报完成且回报输入排空
         if gw_rep_done.load(Ordering::Acquire) && rings.rep.is_empty() {
             live.store(stats);
+            risk_live.store(om.strategy_stats());
             return stats;
         }
 
         publish = publish.wrapping_add(1);
         if did_work && publish.is_multiple_of(64) {
             live.store(stats);
+            risk_live.store(om.strategy_stats());
         }
         if !did_work {
             std::hint::spin_loop();
@@ -829,6 +925,15 @@ fn answer_query(om: &mut OrderManager, market: fcp_proto::types::Market, req: Qu
             snaps.sort_by_key(|t| t.exec_id);
             let _ = resp.send(snaps);
         }
+    }
+}
+
+/// 管理指令路径显示（空 = 适配器默认路径）。
+fn display_path(path: &str) -> &str {
+    if path.is_empty() {
+        "<默认路径>"
+    } else {
+        path
     }
 }
 

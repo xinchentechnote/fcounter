@@ -1,0 +1,15 @@
+[package]
+name = "counter-risk-adapter"
+description = "内嵌风控引擎适配层：omni-rt-engine 事前规则链 → counter-risk 策略风控阶段"
+# 非 workspace 成员（根 Cargo.toml exclude）：作为 counter-app 的可选 path 依赖，
+# 仅在 `--features risk-engine` 构建时参与编译——默认构建不拉 omni-rt-engine。
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+counter-ledger = { path = "../counter-ledger" }
+counter-risk = { path = "../counter-risk" }
+rt-core = { git = "https://github.com/xinchentechnote/omni-rt-engine.git", tag = "v0.1.1" }
+rt-engine-rules = { git = "https://github.com/xinchentechnote/omni-rt-engine.git", tag = "v0.1.1" }
+rt-engine-state = { git = "https://github.com/xinchentechnote/omni-rt-engine.git", tag = "v0.1.1" }

@@ -1,14 +1,17 @@
 //! # counter-app（M4：真实进程组装）
 //!
-//! 极速柜台进程：配置 → WAL 恢复 → 线程编排（ingress / core / gw / egress）→ 信号。
+//! 极速柜台进程：配置 → WAL 恢复 → 线程编排（ingress / ingest / core / gw / egress）→ 信号。
 //!
 //! ```text
-//! SDK ──TCP──▶ ingress ──req──▶ core（去重/风控/冻结/WAL）──to_gw──▶ gw-sse ──▶ 交易所
-//!   ◀───────── egress（扇出）◀──eg── 状态机/记账 ◀──rep── 交易所回报 ◀──────────┘
+//! SDK ──TCP──▶ ingress ──MPSC──▶ ingest ──req──▶ core（去重/风控/冻结/WAL）──to_gw──▶ gw-sse ──▶ 交易所
+//!   ◀────────── egress（扇出）◀──eg── 状态机/记账 ◀──rep── 交易所回报 ◀────────────┘
 //! ```
 //!
+//! ingest 是 req 环的唯一生产者（多连接经有界 MPSC 汇聚——SpscRing 单生产者契约）。
+//!
 //! 服务模式（`duration_ms = 0`，默认）运行至收到信号；限期模式用于测试。
-//! WAL 重启恢复（counter-core::recovery）：订单表/资金/持仓/ExecID 全量重演。
+//! WAL 重启恢复（counter-core::recovery）：订单表/资金/持仓/ExecID 全量重演；
+//! 启用策略风控时重放同时回灌引擎统计窗口与在途簿。SIGUSR1 触发规则热更。
 
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
@@ -17,18 +20,21 @@ mod config;
 mod pipeline;
 mod shutdown;
 
-/// 日志宏：写 stderr，忽略写失败（交易线程绝不因日志崩溃）。
+/// 日志宏：写 stderr，忽略写失败（管道断裂不致命——交易线程绝不因日志崩溃）。
 macro_rules! logln {
     ($($arg:tt)*) => {{
         let _ = writeln!(std::io::stderr(), $($arg)*);
     }};
 }
 
-use config::{BindingConf, Config, FlatConf};
+use config::{BindingConf, Config, FlatConf, RiskConf};
 use counter_core::recovery;
 use counter_core::{LiveStats, OrderManager, PipeEvent, PipelineRings, Termination};
 use counter_ingress::{AccountEntry, IngressCfg, IngressServer};
+use counter_risk::stage::PreTradeRisk;
 use counter_risk::SecurityStatic;
+#[cfg(feature = "risk-engine")]
+use counter_risk_adapter::{EngineRisk, EngineRiskCfg};
 use counter_wal::{WalRecord, WalWriter};
 use hft_infra::tsc::TscClock;
 use hft_infra::{SeqLock, SpscRing};
@@ -38,7 +44,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// 终结协议标志链（逐级排空承诺；信号触发后由主线程置 producer_done）。
+/// 终结协议标志链（producer_done 由 ingest 线程在通道排空后置位）。
 static TERMINATION: Termination = Termination::new_static();
 
 fn main() {
@@ -52,9 +58,12 @@ fn main() {
     // ---- 静态表：证券风控表（按 SecurityID 稀疏索引，缺项 fail-closed）----
     let securities = build_securities(&cfg.securities);
 
+    // ---- 策略风控（内嵌引擎；启动期加载失败 fail-fast，不带病运行）----
+    let strategy = build_strategy(&cfg.risk);
+
     // ---- WAL 恢复（§7.1：重演业务事实，全量重建订单/资金/持仓/ExecID）----
     let records = counter_wal::read_all(&cfg.wal_path).unwrap_or_default();
-    let (om, fresh) = if records.is_empty() {
+    let (mut om, fresh) = if records.is_empty() {
         // 首启：初始资金写入 WAL（重启后由 Deposit 恢复）
         if !cfg.wal_path.is_empty() {
             if let Ok(mut w) = WalWriter::open(&cfg.wal_path, cfg.wal_flush_interval_ms) {
@@ -65,21 +74,29 @@ fn main() {
                 let _ = w.stop();
             }
         }
-        (
-            OrderManager::new(
-                securities,
-                cfg.initial_cash,
-                cfg.rate_per_sec,
-                cfg.rate_burst,
-            ),
-            true,
-        )
+        let mut om = OrderManager::new(
+            securities,
+            cfg.initial_cash,
+            cfg.rate_per_sec,
+            cfg.rate_burst,
+        );
+        if let Some(s) = strategy {
+            om.with_strategy(s);
+        }
+        (om, true)
     } else {
         logln!("WAL 恢复：{} 条记录重演（{}）", records.len(), cfg.wal_path);
-        let om = recovery::rebuild(securities, cfg.rate_per_sec, cfg.rate_burst, &records);
+        let om = recovery::rebuild(
+            securities,
+            cfg.rate_per_sec,
+            cfg.rate_burst,
+            &records,
+            strategy,
+        );
         logln!("{}", recovery::daily_summary(&om));
         (om, false)
     };
+    om.warmup_strategy();
 
     // ---- 组件 ----
     let wal = match WalWriter::open(&cfg.wal_path, cfg.wal_flush_interval_ms) {
@@ -135,14 +152,23 @@ fn main() {
 
     // ---- 线程编排 ----
     let (qtx, qrx) = std::sync::mpsc::channel::<pipeline::QueryReq>();
+    let (atx, arx) = std::sync::mpsc::channel::<pipeline::AdminReq>();
+    let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<PipeEvent>(cap);
+    let risk_live = Arc::new(SeqLock::new(counter_risk::stage::RiskStageStats::default()));
+
+    // ingest：req 环唯一生产者（多连接经 MPSC 汇聚，修 SpscRing 单生产者契约）
+    let ingest_hdl = spawn_named("ingest", None, {
+        let rings = Arc::clone(&rings);
+        move || pipeline::ingest_loop(req_rx, &rings, &TERMINATION)
+    });
+
     let ingress_hdl = spawn_named("ingress", None, {
-        let (rings, ingress) = (Arc::clone(&rings), Arc::clone(&ingress));
+        let (ingress, seq) = (
+            Arc::clone(&ingress),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        );
         move || {
-            let pipe = IngressPipe {
-                rings,
-                seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                qtx,
-            };
+            let pipe = IngressPipe { req_tx, seq, qtx };
             let _ = ingress.run(pipe);
         }
     });
@@ -178,11 +204,17 @@ fn main() {
     };
 
     let core_hdl = spawn_named("core", cfg.pin_core, {
-        let (rings, live) = (Arc::clone(&rings), Arc::clone(&live));
+        let (rings, live, risk_live) = (
+            Arc::clone(&rings),
+            Arc::clone(&live),
+            Arc::clone(&risk_live),
+        );
         let mut deps = CoreDeps {
             om,
             wal,
             qrx,
+            arx,
+            risk_live,
             market: if cfg.gw_exchange == "szse" {
                 fcp_proto::types::Market::Szse
             } else {
@@ -210,7 +242,7 @@ fn main() {
         move || egress_loop(&rings, &ingress, &done)
     });
 
-    // ---- 主循环：统计打印 / 信号或限期退出 ----
+    // ---- 主循环：统计打印 / 规则热更 / 信号或限期退出 ----
     let start = Instant::now();
     let deadline = (cfg.duration_ms > 0).then(|| start + Duration::from_millis(cfg.duration_ms));
     let print_every = Duration::from_millis(cfg.print_interval_ms.max(100));
@@ -222,36 +254,138 @@ fn main() {
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
             break;
         }
+        // SIGUSR1 → 风控规则热更（core 事件边界执行；加载失败保旧包）
+        if shutdown::take_reload_request() {
+            reload_risk_package(&atx, &cfg.risk.package);
+        }
         if last_print.elapsed() >= print_every {
             let snap = live.load();
+            let rs = risk_live.load();
             logln!(
-                "[{:6.1}s] orders_in={} reports_in={} forwarded={}",
+                "[{:6.1}s] orders_in={} reports_in={} forwarded={} | risk: eval={} pass={} warn={} block={} shadow_block={} budget={} halted={}",
                 start.elapsed().as_secs_f64(),
                 snap.orders_in,
                 snap.reports_in,
-                snap.forwarded
+                snap.forwarded,
+                rs.evaluated,
+                rs.pass,
+                rs.warn,
+                rs.block,
+                rs.shadow_block,
+                rs.budget_exceeded,
+                rs.halted,
             );
             last_print = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    // ---- 停机：逐级排空（producer_done → to_gw_done → gw_rep_done）----
+    // ---- 停机：逐级排空（SHUTDOWN → ingest 置 producer_done → to_gw_done → gw_rep_done）----
     logln!("停机中……");
-    TERMINATION.producer_done.store(true, Ordering::Release);
     pipeline::SHUTDOWN.store(true, Ordering::Release);
     let stats = core_hdl.join().expect("core 线程崩溃");
     let gw_n = gw_hdl.join().expect("gw 线程崩溃");
     egress_done.store(true, Ordering::Release);
     let eg_n = eg_hdl.join().expect("egress 线程崩溃");
+    let ing_n = ingest_hdl.join().unwrap_or(0);
 
     logln!("==== M4 运行总结 ====");
     logln!(
-        "耗时 {:.1}s；core {stats:?}；gw 转发 {gw_n}；egress 扇出 {eg_n}",
+        "耗时 {:.1}s；core {stats:?}；gw 转发 {gw_n}；egress 扇出 {eg_n}；ingest 转发 {ing_n}",
         start.elapsed().as_secs_f64()
     );
     let _ = ingress_hdl; // ingress 随连接生命周期管理（stop 后 accept 循环退出）
     ingress.stop();
+}
+
+/// 构建策略风控阶段（内嵌引擎形态；配置缺失/包加载失败 = 进程退出，不带病运行）。
+#[cfg(feature = "risk-engine")]
+fn build_strategy(risk: &RiskConf) -> Option<Box<dyn PreTradeRisk>> {
+    match risk.mode.as_str() {
+        "shadow" | "enforce" => {}
+        other => {
+            if other != "off" {
+                logln!("配置错误：risk.mode={other}（应为 off|shadow|enforce），策略风控不启用");
+            }
+            return None;
+        }
+    }
+    if risk.package.is_empty() {
+        logln!(
+            "配置错误：risk.mode={} 但未配置 risk.package，进程退出（fail-fast）",
+            risk.mode
+        );
+        std::process::exit(1);
+    }
+    let package_toml = match std::fs::read_to_string(&risk.package) {
+        Ok(s) => s,
+        Err(e) => {
+            logln!(
+                "规则包读取失败 {}：{e}，进程退出（fail-fast）",
+                risk.package
+            );
+            std::process::exit(1);
+        }
+    };
+    let ec = EngineRiskCfg {
+        package_toml,
+        package_path: risk.package.clone(),
+        shadow: risk.mode == "shadow",
+        budget_ns: risk.budget_us.saturating_mul(1_000),
+        fail_closed_budget: risk.fail_closed,
+    };
+    match EngineRisk::new(&ec) {
+        Ok(e) => {
+            logln!(
+                "策略风控已启用：mode={} package={} version={} budget={}μs fail_closed_budget={}",
+                risk.mode,
+                risk.package,
+                e.package_version(),
+                risk.budget_us,
+                risk.fail_closed
+            );
+            Some(Box::new(e))
+        }
+        Err(e) => {
+            logln!(
+                "规则包加载失败 {}：{e}，进程退出（fail-fast）",
+                risk.package
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+/// 无引擎形态：`mode != off` 的配置与二进制能力不匹配 = fail-fast（配置错误，
+/// 不允许静默降级为无风控运行）。
+#[cfg(not(feature = "risk-engine"))]
+fn build_strategy(risk: &RiskConf) -> Option<Box<dyn PreTradeRisk>> {
+    if risk.mode != "off" {
+        logln!(
+            "配置错误：risk.mode={} 需要内嵌风控引擎构建（cargo build --features risk-engine），进程退出（fail-fast）",
+            risk.mode
+        );
+        std::process::exit(1);
+    }
+    None
+}
+
+/// 触发规则热更并等待 core 应答（主线程冷路径；结果由 core 打日志）。
+fn reload_risk_package(atx: &std::sync::mpsc::Sender<pipeline::AdminReq>, package: &str) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let req = pipeline::AdminReq::ReloadRisk {
+        path: package.to_string(),
+        resp: tx,
+    };
+    if atx.send(req).is_err() {
+        logln!("[risk] 规则热更失败：core 通道已断开");
+        return;
+    }
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => logln!("[risk] 规则热更失败（保留旧包）：{e}"),
+        Err(_) => logln!("[risk] 规则热更超时（core 未应答）"),
+    }
 }
 
 /// 当天交易日（YYYYMMDD，本地 UTC 日历日；撮合模拟器无时区语义）。

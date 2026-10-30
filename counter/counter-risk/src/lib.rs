@@ -1,7 +1,8 @@
 //! # counter-risk
 //!
 //! 柜台内联前置校验（counter-design.md §3.4，M4b）——只保留**正确性必需**的
-//! 同步检查；策略性风控（集中度/自成交/合规）外置独立风控系统。
+//! 同步检查；策略性风控（集中度/自成交/合规）经 [`stage::PreTradeRisk`] 插槽
+//! 内嵌独立风控引擎（见 counter-risk-adapter，omni-rt-engine 适配层）。
 //!
 //! 六项检查（全部同步、内存表、无 IO）：
 //!
@@ -18,6 +19,8 @@
 
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
+
+pub mod stage;
 
 use counter_ledger::Ledger;
 
@@ -65,6 +68,15 @@ pub enum RiskReject {
     RateLimited,
     /// 证券表缺项（fail-closed）
     UnknownSecurity,
+    /// 策略风控引擎拒绝（`rule_id` 为引擎规则 id，日志/对账用）
+    RiskBlocked {
+        /// 引擎规则 id
+        rule_id: u16,
+    },
+    /// 引擎评估预算超限且策略为 fail-closed
+    RiskBudgetExceeded,
+    /// Kill-Switch 生效（引擎指令停新单）
+    RiskHalted,
 }
 
 impl RiskReject {
@@ -78,6 +90,9 @@ impl RiskReject {
             RiskReject::InsufficientPosition(_) => 0x0003,
             RiskReject::RateLimited => 0x0005,
             RiskReject::UnknownSecurity => 0x0004,
+            RiskReject::RiskBlocked { .. } => 0x0006,
+            RiskReject::RiskBudgetExceeded => 0x0007,
+            RiskReject::RiskHalted => 0x0008,
         }
     }
 }
@@ -130,6 +145,8 @@ pub struct RiskEngine<'a> {
 /// 委托检查输入（与方向解耦的最小字段集）。
 #[derive(Clone, Copy, Debug)]
 pub struct OrderToCheck {
+    /// 账户（v1 单账户恒为会话主账户；多账户预留）
+    pub account_id: u32,
     /// 证券代码
     pub security_id: u32,
     /// 委托价（定点 -4）
@@ -138,6 +155,8 @@ pub struct OrderToCheck {
     pub qty: i64,
     /// true=买入（资金检查）；false=卖出（持仓检查）
     pub is_buy: bool,
+    /// 市价单（策略风控请求因子 1004）
+    pub is_market: bool,
 }
 
 impl<'a> RiskEngine<'a> {
@@ -225,10 +244,12 @@ mod tests {
 
     fn order(price: i64, qty: i64, is_buy: bool) -> OrderToCheck {
         OrderToCheck {
+            account_id: 1,
             security_id: 600519,
             price,
             qty,
             is_buy,
+            is_market: false,
         }
     }
 
@@ -290,17 +311,21 @@ mod tests {
         let l = ledger();
         let mut e = engine(&sec, &l);
         let halted = OrderToCheck {
+            account_id: 1,
             security_id: 1,
             price: 1000,
             qty: 100,
             is_buy: true,
+            is_market: false,
         };
         assert_eq!(e.check(&halted), Err(RiskReject::SecurityHalted), "停牌");
         let unknown = OrderToCheck {
+            account_id: 1,
             security_id: 999999,
             price: 1000,
             qty: 100,
             is_buy: true,
+            is_market: false,
         };
         assert_eq!(
             e.check(&unknown),

@@ -124,7 +124,7 @@ fn wal_crash_recovery_state_consistent() {
     // 崩溃后：读 WAL 重放
     let records = read_all(&path).expect("WAL 可读");
     assert_eq!(records.len(), 6, "Deposit+2×Submit+2×Trade+1×Final");
-    let mut rebuilt = rebuild(securities(), 1_000_000, 1_000_000, &records);
+    let mut rebuilt = rebuild(securities(), 1_000_000, 1_000_000, &records, None);
 
     // 状态一致
     assert_eq!(state_digest(&om), state_digest(&rebuilt));
@@ -182,7 +182,7 @@ fn day_roll_cycle_with_archive() {
 
     // 重放归档：T+1 晋升生效（今日买入归零 → 可卖 = 总仓）
     let records = read_all(&archived).unwrap();
-    let rebuilt = rebuild(securities(), 1_000_000, 1_000_000, &records);
+    let rebuilt = rebuild(securities(), 1_000_000, 1_000_000, &records, None);
     let p = rebuilt.ledger().position(600519);
     assert_eq!(p.total_qty, 1400);
     assert_eq!(p.available_qty(), 1400, "日切后 T+1 买入晋升为可卖");
@@ -249,7 +249,7 @@ fn truncated_tail_recovery() {
     let records = read_all(&path).unwrap();
     assert_eq!(records.len(), 3, "截断尾部丢弃");
 
-    let rebuilt = rebuild(securities(), 1_000_000, 1_000_000, &records);
+    let rebuilt = rebuild(securities(), 1_000_000, 1_000_000, &records, None);
     assert_eq!(rebuilt.ledger().position(600519).total_qty, 500);
     assert_eq!(state_digest(&rebuilt).next_exec, 2);
 

@@ -13,6 +13,9 @@ members = [
     "counter/counter-risk",
     "counter/counter-wal",
 ]
+# counter-risk-adapter（内嵌风控引擎适配层）是 counter-app 的**可选** path 依赖：
+# 默认构建不内嵌引擎（不拉 omni-rt-engine）；`--features risk-engine` 显式启用。
+exclude = ["counter/counter-risk-adapter"]
 
 [workspace.package]
 version = "0.3.0"

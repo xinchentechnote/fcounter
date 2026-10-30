@@ -19,6 +19,9 @@
 //! 回报序号由调用方（Ingress）分配；本模块产出回报内容。
 
 use counter_ledger::Ledger;
+use counter_risk::stage::{
+    OccupyEvent, PreTradeRisk, ReleaseEvent, RiskContext, RiskStageStats, TradeEvent,
+};
 use counter_risk::{OrderToCheck, RiskEngine, RiskReject, SecurityStatic, TokenBucket};
 use fcp_proto::business::cancel_reject::CancelReject;
 use fcp_proto::business::new_order_single::NewOrderSingle;
@@ -148,6 +151,8 @@ pub struct OrderManager {
     orders: HashMap<u64, OrderRecord>,
     trades: Vec<TradeRecord>,
     next_exec: u64,
+    /// 策略风控阶段（内嵌引擎适配器；None = 不启用，行为与历史版本一致）
+    strategy: Option<Box<dyn PreTradeRisk>>,
 }
 
 impl OrderManager {
@@ -165,6 +170,37 @@ impl OrderManager {
             orders: HashMap::new(),
             trades: Vec::new(),
             next_exec: 1,
+            strategy: None,
+        }
+    }
+
+    /// 挂载策略风控阶段（内嵌引擎；须在恢复重放前挂载以回灌引擎状态）。
+    pub fn with_strategy(&mut self, s: Box<dyn PreTradeRisk>) -> &mut Self {
+        self.strategy = Some(s);
+        self
+    }
+
+    /// 策略阶段可变视图（Core 冷路径：指令排空/热更/预热）。
+    pub fn strategy_mut(&mut self) -> Option<&mut Box<dyn PreTradeRisk>> {
+        self.strategy.as_mut()
+    }
+
+    /// 策略阶段统计快照（未启用返回全零）。
+    pub fn strategy_stats(&self) -> RiskStageStats {
+        self.strategy
+            .as_ref()
+            .map(|s| s.stats())
+            .unwrap_or_default()
+    }
+
+    /// 预热策略阶段（消化 TSC 校准等一次性开销；不污染统计/在途状态）。
+    pub fn warmup_strategy(&mut self) {
+        if let Some(s) = self.strategy.as_mut() {
+            let ctx = RiskContext {
+                securities: &self.securities,
+                ledger: &self.ledger,
+            };
+            s.warmup(&ctx);
         }
     }
 
@@ -186,6 +222,7 @@ impl OrderManager {
     // ---------------- WAL 重放（M6 恢复路径；仅 recovery::apply 调用） ----------------
 
     /// 重放申报：登记订单 + 冻结（不经过风控/限频——历史事实重演）。
+    /// 策略阶段同步记在途占用（崩溃恢复回灌）。
     pub fn replay_submitted(
         &mut self,
         cl_ord_id: u64,
@@ -214,9 +251,18 @@ impl OrderManager {
             state: OrderState::New,
             local_reject: false,
         });
+        if let Some(s) = self.strategy.as_mut() {
+            s.on_order_accepted(&OccupyEvent {
+                account_id: 0,
+                security_id,
+                price,
+                qty,
+                is_buy,
+            });
+        }
     }
 
-    /// 重放成交：结算 + 缓存 + ExecID 推进。
+    /// 重放成交：结算 + 缓存 + ExecID 推进。策略阶段同步回灌成交窗口与在途折减。
     pub fn replay_trade(&mut self, cl_ord_id: u64, exec_id: u64, qty: i64, px: i64, ts: i64) {
         let Some(rec) = self.orders.get(&cl_ord_id) else {
             return;
@@ -245,9 +291,20 @@ impl OrderManager {
             ts,
         });
         self.next_exec = self.next_exec.max(exec_id + 1);
+        if let Some(s) = self.strategy.as_mut() {
+            s.on_trade(&TradeEvent {
+                account_id: 0,
+                security_id,
+                order_price: price,
+                fill_price: px,
+                qty,
+                is_buy,
+                ts_ms: ts_ms(ts),
+            });
+        }
     }
 
-    /// 重放终态：释放剩余冻结 + 状态收敛。
+    /// 重放终态：释放剩余冻结 + 状态收敛。策略阶段同步释放在途占用。
     pub fn replay_final(&mut self, cl_ord_id: u64, kind: u8, leaves: i64) {
         let Some(rec) = self.orders.get(&cl_ord_id) else {
             return;
@@ -269,6 +326,15 @@ impl OrderManager {
         } else {
             OrderState::Rejected
         };
+        if let Some(s) = self.strategy.as_mut() {
+            s.on_order_released(&ReleaseEvent {
+                account_id: 0,
+                security_id,
+                price,
+                qty: leaves,
+                is_buy,
+            });
+        }
     }
 
     /// 订单查找。
@@ -315,21 +381,39 @@ impl OrderManager {
             return self.local_reject(m, RiskReject::RateLimited.code());
         }
 
-        // ③-⑤ 风控五项
+        // ③-⑤ 风控六项（内联）
         let is_buy = m.side == Side::Buy;
-        let mut risk = RiskEngine::new(&self.securities, &self.ledger);
-        let check = risk.check(&OrderToCheck {
+        let oct = OrderToCheck {
+            account_id: m.account_id.get(),
             security_id: m.security_id.get(),
             price: self.dec_to_fixed(&m.price),
             qty: m.order_qty,
             is_buy,
-        });
+            // FB-SDK 无单一"市价"变体：非限价（对手方最优/五档/转撤等）即市价类
+            is_market: m.ord_type != OrdType::Limit,
+        };
+        let mut risk = RiskEngine::new(&self.securities, &self.ledger);
+        let check = risk.check(&oct);
         if let Err(r) = check {
             return self.local_reject(m, r.code());
         }
 
+        // ③' 策略风控阶段（内嵌引擎；Kill-Switch → 内联六项后即拒）
+        if let Some(s) = self.strategy.as_mut() {
+            if s.halted() {
+                return self.local_reject(m, RiskReject::RiskHalted.code());
+            }
+            let ctx = RiskContext {
+                securities: &self.securities,
+                ledger: &self.ledger,
+            };
+            if let Err(r) = s.check(&ctx, &oct) {
+                return self.local_reject(m, r.code());
+            }
+        }
+
         // ⑥ ledger 实际冻结
-        let price = self.dec_to_fixed(&m.price);
+        let price = oct.price;
         let fr = if is_buy {
             self.ledger.freeze_for_buy(price, m.order_qty)
         } else {
@@ -345,7 +429,7 @@ impl OrderManager {
             return self.local_reject(m, code);
         }
 
-        // ⑦ 登记 + 路由
+        // ⑦ 登记 + 路由（Pass 后置占用：策略阶段的在途簿在此登记）
         self.orders.insert(
             m.cl_ord_id.get(),
             OrderRecord {
@@ -360,6 +444,15 @@ impl OrderManager {
                 local_reject: false,
             },
         );
+        if let Some(s) = self.strategy.as_mut() {
+            s.on_order_accepted(&OccupyEvent {
+                account_id: oct.account_id,
+                security_id: oct.security_id,
+                price: oct.price,
+                qty: oct.qty,
+                is_buy: oct.is_buy,
+            });
+        }
         SubmitOutcome::Accept
     }
 
@@ -386,8 +479,8 @@ impl OrderManager {
                     rec.state = OrderState::Accepted;
                 }
             }
-            4 => {
-                // 撤单确认：在场态 → Cancelled；释放剩余冻结
+            4 | 8 => {
+                // 撤单确认/交易所拒绝：释放剩余冻结 + 终态（释放量 = 剩余在途）
                 let leaves = rec.leaves_qty();
                 if leaves > 0 {
                     if is_buy {
@@ -396,18 +489,29 @@ impl OrderManager {
                         self.ledger.release_sell(rec.security_id, leaves).ok()?;
                     }
                 }
-                rec.state = OrderState::Cancelled;
-            }
-            8 => {
-                // 交易所拒绝：→ Rejected；释放全部冻结
-                if is_buy {
-                    self.ledger.release_buy(rec.price, rec.qty).ok()?;
+                rec.state = if exec_type_raw == 4 {
+                    OrderState::Cancelled
                 } else {
-                    self.ledger.release_sell(rec.security_id, rec.qty).ok()?;
-                }
-                rec.state = OrderState::Rejected;
+                    OrderState::Rejected
+                };
             }
             _ => return None,
+        }
+        let (rel_security, rel_price, rel_is_buy, rel_qty) = match exec_type_raw {
+            4 | 8 => {
+                let rec = self.orders.get(&cl_ord_id).unwrap();
+                (rec.security_id, rec.price, rec.side == 1, rec.leaves_qty())
+            }
+            _ => (0, 0, false, 0),
+        };
+        if let Some(s) = self.strategy.as_mut() {
+            s.on_order_released(&ReleaseEvent {
+                account_id: 0,
+                security_id: rel_security,
+                price: rel_price,
+                qty: rel_qty,
+                is_buy: rel_is_buy,
+            });
         }
         let rec = self.orders.get(&cl_ord_id).unwrap();
         let mut c = self.make_confirm(
@@ -480,6 +584,17 @@ impl OrderManager {
                 rec.leaves_qty(),
             )
         };
+        if let Some(s) = self.strategy.as_mut() {
+            s.on_trade(&TradeEvent {
+                account_id: 0,
+                security_id,
+                order_price: snapshot.price,
+                fill_price: last_px,
+                qty: last_qty,
+                is_buy,
+                ts_ms: ts_ms(ts),
+            });
+        }
 
         Some(Trade {
             seq_num: 0, // Ingress 分配
@@ -499,6 +614,9 @@ impl OrderManager {
 
     /// 撤单请求。
     pub fn request_cancel(&mut self, m: &OrderCancel) -> CancelOutcome {
+        if let Some(s) = self.strategy.as_mut() {
+            s.on_cancel();
+        }
         let rec = match self.orders.get(&m.orig_cl_ord_id.get()) {
             Some(r) => r,
             None => {
@@ -565,12 +683,15 @@ impl OrderManager {
         })
     }
 
-    /// 日切：缓存清空 + T+1 晋升 + ExecID 归 1。
+    /// 日切：缓存清空 + T+1 晋升 + ExecID 归 1。策略阶段同步重置窗口/在途簿。
     pub fn day_roll(&mut self) {
         self.ledger.on_day_roll();
         self.orders.clear();
         self.trades.clear();
         self.next_exec = 1;
+        if let Some(s) = self.strategy.as_mut() {
+            s.on_day_roll();
+        }
     }
 
     // ---------------- 内部 ----------------
@@ -634,5 +755,15 @@ impl OrderManager {
         };
         self.orders.insert(m.cl_ord_id.get(), rec);
         SubmitOutcome::LocalReject(Box::new(c))
+    }
+}
+
+/// 纳秒时间戳 → 毫秒（负值/溢出归 0；策略阶段窗口统计口径）。
+#[inline]
+fn ts_ms(ts_ns: i64) -> u64 {
+    if ts_ns <= 0 {
+        0
+    } else {
+        (ts_ns / 1_000_000) as u64
     }
 }

@@ -21,12 +21,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 协议层（fcp）与 SDK 层（fbsdk）为私有仓库（git tag 依赖），匿名拉取 404；
-      # XC_READ_TOKEN 为对两仓只读的 fine-grained PAT
+      # fcp / fbsdk / omni-rt-engine 为私有仓库（git tag 依赖），匿名拉取 404；
+      # XC_READ_TOKEN 为对各仓只读的 fine-grained PAT。
+      # 默认构建不内嵌风控引擎（不依赖 omni-rt-engine）；凭证仅供 risk-engine 形态使用。
       - name: 配置私有仓库拉取凭证
         run: |
           git config --global url."https://x-access-token:${{ secrets.XC_READ_TOKEN }}@github.com/xinchentechnote/fcp.git".insteadOf "https://github.com/xinchentechnote/fcp.git"
           git config --global url."https://x-access-token:${{ secrets.XC_READ_TOKEN }}@github.com/xinchentechnote/fbsdk.git".insteadOf "https://github.com/xinchentechnote/fbsdk.git"
+          git config --global url."https://x-access-token:${{ secrets.XC_READ_TOKEN }}@github.com/xinchentechnote/omni-rt-engine.git".insteadOf "https://github.com/xinchentechnote/omni-rt-engine.git"
 
       - uses: dtolnay/rust-toolchain@1.92
         with:
@@ -35,13 +37,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: rustfmt
-        run: cargo fmt --all --check
+        run: |
+          cargo fmt --all --check
+          rustfmt --edition 2021 --check counter/counter-risk-adapter/src/lib.rs
 
-      - name: clippy
+      - name: clippy（默认构建：不内嵌引擎）
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: test
+      - name: test（默认构建）
         run: cargo test --workspace
 
-      - name: release build（LTO profile）
-        run: cargo build --workspace --release
+      - name: clippy（内嵌引擎 risk-engine）
+        run: |
+          cargo clippy -p counter-app --features risk-engine --all-targets -- -D warnings
+          cd counter/counter-risk-adapter && cargo clippy --all-targets -- -D warnings
+
+      - name: test（内嵌引擎 + adapter）
+        run: |
+          cargo test -p counter-app --features risk-engine
+          cd counter/counter-risk-adapter && cargo test
+
+      - name: release build（LTO profile，两种形态）
+        run: |
+          cargo build --workspace --release
+          cargo build -p counter-app --features risk-engine --release

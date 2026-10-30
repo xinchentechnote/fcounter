@@ -1,0 +1,106 @@
+# 策略风控规则包示例（omni-rt-engine rt-engine-rules schema）
+# 加载即编译：因子存在性/量纲一致性/布尔性在加载期校验，失败保旧包（fail-safe）。
+#
+# 口径（与柜台对齐，见 counter-risk-adapter 文档）：
+# * order_price：柜台定点 1e-4 元直传；tick_size 参数配同量纲值
+# * order_qty：股
+# * order_price * order_qty = AMOUNT（定点 1e-4 元）
+# * 行情类因子（last_price 等）柜台 v1 无行情 → Missing，引用它的规则按 on_error 处理
+
+[package]
+id = "rp-counter-example"
+version = 1
+stage = "enforce"            # shadow | warn | enforce（包级缺省，规则可覆盖）
+
+[params.max_order_amount_limit]
+value = 200_000_000_00       # 200 万元（AMOUNT 定点 1e-4）
+unit = "AMOUNT"
+
+[params.freq_limit_1s]
+value = 50
+unit = "COUNT"
+
+[params.freq_limit_60s]
+value = 1_000
+unit = "COUNT"
+
+[params.inflight_amount_limit]
+value = 1_000_000_000_00     # 1 亿元在途买入上限
+unit = "AMOUNT"
+
+# ---- 指标（命名表达式，编译进 Plan：CSE + 常量折叠 + 定点缩放）----
+[[indicators]]
+id = 1001
+code = "order_amount"
+expr = "order_price * order_qty"
+
+# ---- 事前规则链（priority 升序；enforce-Block 命中即停链）----
+
+[[rules]]
+id = 2001
+name = "单笔委托金额上限"
+mode = "pre"
+priority = 30
+cond = "order_amount > max_order_amount_limit"
+on_error = "block"           # 因子失败 fail-close（缺省 skip = fail-open）
+actions = [{ kind = "block", code = 1009 }]
+
+[[rules]]
+id = 2002
+name = "报单频率（1s）"
+mode = "pre"
+priority = 35
+cond = "order_cnt_1s > freq_limit_1s"
+actions = [{ kind = "block", code = 1003 }]
+
+[[rules]]
+id = 2003
+name = "报单频率（60s）"
+mode = "pre"
+priority = 36
+cond = "order_cnt_60s > freq_limit_60s"
+actions = [{ kind = "block", code = 1003 }]
+
+[[rules]]
+id = 2004
+name = "在途买入金额上限"
+mode = "pre"
+priority = 40
+cond = "in_flight_buy_amount + order_amount > inflight_amount_limit"
+on_error = "block"
+actions = [{ kind = "block", code = 1010 }]
+
+# warn：命中放行 + 告警计数（最终决策升为 Warn）
+[[rules]]
+id = 2005
+name = "资金充足性观察"
+mode = "pre"
+priority = 50
+stage = "warn"
+cond = "available_balance - order_amount < 0"
+actions = [{ kind = "warn" }]
+
+# 指令：命中后下发 KillSwitch（柜台侧落地为停新单，新申报拒 0x0008），
+# 并透传 Core 冷路径日志。其余可用指令：CancelAllOrders / BlockSecurity /
+# UnblockSecurity / BlockAccount / UnblockAccount / FreezeInflow / UnfreezeInflow /
+# BypassOn / BypassOff / ReloadRules
+[[rules]]
+id = 2006
+name = "巨额委托熔断"
+mode = "pre"
+priority = 60
+cond = "order_amount > 50_000_000_000_00"
+actions = [
+    { kind = "instr", type = "KillSwitch", target = "global", ttl_s = 0 },
+    { kind = "alert", level = "critical" },
+]
+
+# 影子规则：不进主链（主链不评估、不占预算），由影子包流程双跑比对
+[[rules]]
+id = 2007
+name = "自成交防范（影子）"
+mode = "pre"
+priority = 70
+stage = "shadow"
+cond = "order_qty > 1_000_000"
+actions = [{ kind = "block", code = 1011 }]

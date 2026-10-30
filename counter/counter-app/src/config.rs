@@ -94,6 +94,30 @@ pub struct SecurityConf {
     pub trading_status: u8,
 }
 
+/// 策略风控（内嵌引擎）配置。
+#[derive(Clone, Debug)]
+pub struct RiskConf {
+    /// off | shadow | enforce（off = 不启用，行为与历史版本一致）
+    pub mode: String,
+    /// 规则包路径（TOML；shadow/enforce 必配）
+    pub package: String,
+    /// 单次评估预算（微秒；引擎 L1 门限 30）
+    pub budget_us: u64,
+    /// 预算超限收口：true = 拒绝（fail-closed）；false = 放行 + 计数
+    pub fail_closed: bool,
+}
+
+impl Default for RiskConf {
+    fn default() -> Self {
+        RiskConf {
+            mode: "off".to_string(),
+            package: String::new(),
+            budget_us: 30,
+            fail_closed: true,
+        }
+    }
+}
+
 /// 进程配置。
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -138,6 +162,8 @@ pub struct Config {
     pub wal_path: String,
     /// WAL 组提交刷盘间隔（ms）
     pub wal_flush_interval_ms: u64,
+    /// 策略风控（内嵌引擎）
+    pub risk: RiskConf,
 }
 
 impl Default for Config {
@@ -166,6 +192,7 @@ impl Default for Config {
             securities: vec![],
             wal_path: "data/counter.wal".to_string(),
             wal_flush_interval_ms: 20,
+            risk: RiskConf::default(),
         }
     }
 }
@@ -233,6 +260,12 @@ impl Config {
                 .unwrap_or_default(),
             wal_path: conf.get_str("wal.path", &d.wal_path),
             wal_flush_interval_ms: conf.get_u64("wal.flush_interval_ms", d.wal_flush_interval_ms),
+            risk: RiskConf {
+                mode: conf.get_str("risk.mode", &d.risk.mode),
+                package: conf.get_str("risk.package", &d.risk.package),
+                budget_us: conf.get_u64("risk.budget_us", d.risk.budget_us),
+                fail_closed: conf.get_bool("risk.fail_closed", d.risk.fail_closed),
+            },
         }
     }
 }

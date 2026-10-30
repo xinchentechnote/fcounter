@@ -218,7 +218,10 @@ pub struct WalWriter {
 type Queue = Arc<(Mutex<Vec<Vec<u8>>>, AtomicBool)>;
 
 impl WalWriter {
-    /// 刷盘线程主体：组提交 batch 写文件，stop 置位后退出。
+    /// 刷盘线程主体：组提交 batch 写文件。
+    ///
+    /// 退出语义（缺陷修复）：stop 置位后**排空手中及队列残余批次再退出**——
+    /// 保证 stop 前入队的记录全部按入队顺序落盘（前置条件：调用 stop 前生产方已停）。
     fn spawn_flusher(
         queue: Queue,
         mut file: File,
@@ -229,9 +232,6 @@ impl WalWriter {
             .spawn(move || {
                 let (q, stop) = (&queue.0, &queue.1);
                 loop {
-                    if stop.load(Ordering::Acquire) {
-                        return;
-                    }
                     let batch: Vec<Vec<u8>> = {
                         let mut q = q.lock().unwrap();
                         std::mem::take(&mut *q)
@@ -241,6 +241,12 @@ impl WalWriter {
                             let _ = file.write_all(f);
                         }
                         let _ = file.flush();
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        // 排空退出：队列已空（生产方已停）才允许返回
+                        if q.lock().unwrap().is_empty() {
+                            return;
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(flush_interval_ms.max(1)));
                 }
@@ -283,10 +289,14 @@ impl WalWriter {
     }
 
     /// 日切归档：关闭当前文件并 rename 为 `.归档后缀`，新开空文件继续。
+    ///
+    /// 缺陷修复：必须**先停刷盘线程**（退出前排空其手中批次）再同步刷净——
+    /// 原实现 `flush_now` 与存活的刷盘线程并发写同一文件，批次可乱序落盘，
+    /// 归档重放会丢成交（Trade 先于 OrderSubmitted 即被丢弃）。
     pub fn rotate(&mut self, archive_suffix: &str) -> std::io::Result<()> {
-        self.flush_now()?;
-        // 刷盘线程持有的旧句柄继续写旧 inode——先停线程再换文件
         self.stop_flusher();
+        self.flush_now()?;
+        // 刷盘线程已退出，rename 后重开文件继续
         let archived = self.path.with_extension(archive_suffix);
         std::fs::rename(&self.path, &archived)?;
         let file = OpenOptions::new()
@@ -306,24 +316,26 @@ impl WalWriter {
     }
 
     fn stop_flusher(&mut self) {
-        // 先置 stop 再 join——刷盘线程仅在 stop 置位后退出
+        // 先置 stop 再 join——刷盘线程排空手中批次后退出（见 spawn_flusher）
         self.queue.1.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
     }
 
-    /// 停机：刷净队列、停线程、flush 文件。
+    /// 停机：停刷盘线程（排空）→ 刷净队列 → flush 文件。文件内顺序 = 入队顺序。
     pub fn stop(&mut self) -> std::io::Result<()> {
-        self.flush_now()?;
         self.stop_flusher();
+        self.flush_now()?;
         self.file.lock().unwrap().flush()
     }
 }
 
 impl Drop for WalWriter {
     fn drop(&mut self) {
-        let _ = self.flush_now();
+        // stop（先停线程排空再刷净）：保证 drop 后文件内顺序 = 入队顺序，
+        // 且刷盘线程不泄漏（原实现仅 flush_now，与存活的刷盘线程可乱序）
+        let _ = self.stop();
     }
 }
 
@@ -484,6 +496,60 @@ mod tests {
         assert!(archived.exists(), "归档文件存在");
         assert_eq!(read_all(&archived).unwrap(), vec![rec_submit(1)]);
         assert_eq!(read_all(&path).unwrap(), vec![rec_submit(2)]);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&archived);
+    }
+
+    /// 缺陷回归：归档与停机后，文件内记录顺序必须与入队顺序一致。
+    ///
+    /// 原实现 `rotate`/`stop` 先 `flush_now` 再停刷盘线程——两者并发写同一文件，
+    /// 批次可乱序落盘；归档重放时 Trade 先于 OrderSubmitted 即被丢弃（丢成交）。
+    #[test]
+    fn archive_and_stop_preserve_append_order() {
+        let dir = std::env::temp_dir().join("wal-test-order");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wal.bin");
+        let archived = dir.join("wal.day");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&archived);
+
+        const N: i64 = 60;
+        let amounts = |recs: &[WalRecord]| -> Vec<i64> {
+            recs.iter()
+                .map(|r| match r {
+                    WalRecord::Deposit { amount } => *amount,
+                    _ => -1,
+                })
+                .collect()
+        };
+        let expect: Vec<i64> = (1..=N).collect();
+
+        let mut w = WalWriter::open(&path, 1).unwrap();
+        for i in 1..=N {
+            w.append(&WalRecord::Deposit { amount: i });
+            if i % 7 == 0 {
+                // 促使组提交切批：刷盘线程与主线程的 flush 窗口交错
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        w.rotate("day").unwrap();
+
+        // 归档：顺序 = 入队顺序（错序即丢失语义）
+        let recs = read_all(&archived).unwrap();
+        assert_eq!(amounts(&recs), expect, "归档内记录必须保序");
+
+        // 停机路径同样保序
+        let expect2: Vec<i64> = (1..=N).map(|i| 1000 + i).collect();
+        for i in 1..=N {
+            w.append(&WalRecord::Deposit { amount: 1000 + i });
+            if i % 5 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        w.stop().unwrap();
+        let recs2 = read_all(&path).unwrap();
+        assert_eq!(amounts(&recs2), expect2, "停机后文件必须保序");
+
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&archived);
     }

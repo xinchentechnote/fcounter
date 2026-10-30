@@ -70,8 +70,7 @@ fn main() {
                 w.append(&WalRecord::Deposit {
                     amount: cfg.initial_cash,
                 });
-                let _ = w.flush_now();
-                let _ = w.stop();
+                let _ = w.stop(); // 停线程排空 + 刷净（保序）
             }
         }
         let mut om = OrderManager::new(
@@ -223,9 +222,9 @@ fn main() {
         };
         move || {
             let stats = core_loop_real(&mut deps, &rings, &live, &TERMINATION);
-            // Core 退出：WAL 排空落盘并停止后台刷盘线程
+            // Core 退出：stop = 停刷盘线程排空 + 刷净（文件内顺序 = 入队顺序；
+            // 勿在 stop 前调 flush_now——与存活的刷盘线程并发写会乱序）
             if let Ok(mut w) = Arc::try_unwrap(deps.wal) {
-                let _ = w.flush_now();
                 let _ = w.stop();
             }
             stats

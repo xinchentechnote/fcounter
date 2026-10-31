@@ -25,7 +25,8 @@ echo "=== 2/4 构建 fbsdk-ffi cdylib ==="
 (cd "$FBSDK_DIR" && cargo build -p fbsdk-ffi --release)
 
 echo "=== 3/4 构建 gt-auto（-tags fbsdk）==="
-(cd "$GT_AUTO_DIR" && CGO_ENABLED=1 go build -tags fbsdk -o bin/gt-auto-fcounter ./cmd/gt-auto)
+# cgo 链接需 fbsdk-ffi cdylib 的路径（模块缓存内不含 Rust 产物）
+(cd "$GT_AUTO_DIR" && CGO_ENABLED=1 CGO_LDFLAGS="-L$(cd "$FBSDK_DIR" && pwd)/target/release" go build -tags fbsdk -o bin/gt-auto-fcounter ./cmd/gt-auto)
 
 # run_market <标签> <交易所 sse|szse> <gt-auto 监听口> <gt-auto 配置> <用例>
 run_market() {

@@ -80,6 +80,12 @@
 ./scripts/latency_e2e.sh     # 端到端延迟测量（经 fbsdk-interop）
 ```
 
+`counter-app` 的进程级集成测试通过 Cargo 注入的 `CARGO_BIN_EXE_counter-app` 启动子进程；
+该绝对路径会编进测试二进制。若检出目录在构建后移动，旧 `target/` 可能继续引用原路径并报
+`counter-app 启动: No such file or directory`。此时删除对应测试产物，或用新的 target 目录
+重跑（例如 `CARGO_TARGET_DIR=$(mktemp -d) cargo test --workspace`）；这类报错不是柜台启动
+逻辑本身失败。
+
 gt-auto 全链路发布验收（SDK ↔ 柜台 ↔ 交易所模拟，沪深两市场）已于 2026-10 迁至
 [fc-e2e](https://github.com/xinchentechnote/fc-e2e) 仓：用例权威副本
 `e2e/gtauto/` + 编排脚本 `scripts/e2e_gt_auto.sh`，验收独立于本仓演进。

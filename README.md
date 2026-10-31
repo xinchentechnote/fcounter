@@ -79,3 +79,7 @@
 ./scripts/test.sh            # fmt / clippy / test（与 CI 同一套）
 ./scripts/latency_e2e.sh     # 端到端延迟测量（经 fbsdk-interop）
 ```
+
+gt-auto 全链路发布验收（SDK ↔ 柜台 ↔ 交易所模拟，沪深两市场）已于 2026-10 迁至
+[fc-e2e](https://github.com/xinchentechnote/fc-e2e) 仓：用例权威副本
+`e2e/gtauto/` + 编排脚本 `scripts/e2e_gt_auto.sh`，验收独立于本仓演进。

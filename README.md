@@ -3,7 +3,7 @@
 极速柜台（Counter）本体：策略与交易所之间的**唯一必经点**。v1 覆盖沪深现货集中竞价（A 股）主链路：
 委托/撤单/成交、前置风控、资金持仓记账、双市场网关、WAL 崩溃恢复与日切。
 
-架构与开发方案见 [flex-bin/counter-design.md](https://github.com/xinchentechnote/flex-bin/blob/main/counter-design.md)。
+架构与开发方案见 [fjournal/counter-design.md](https://github.com/xinchentechnote/fjournal/blob/main/counter-design.md)。
 
 ## 成员
 

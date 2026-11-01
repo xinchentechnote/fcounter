@@ -247,7 +247,9 @@ fn main() {
     let print_every = Duration::from_millis(cfg.print_interval_ms.max(100));
     let mut last_print = Instant::now();
     loop {
-        if pipeline::SHUTDOWN.load(Ordering::Relaxed) {
+        // SIGTERM/SIGINT 落在 shutdown::SHUTDOWN（信号处理器写入），
+        // pipeline::SHUTDOWN 是排空链路的旗——服务模式此前只看后者，信号停不掉
+        if pipeline::SHUTDOWN.load(Ordering::Relaxed) || shutdown::requested() {
             break;
         }
         if deadline.is_some_and(|dl| Instant::now() >= dl) {

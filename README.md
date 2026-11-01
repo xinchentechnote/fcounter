@@ -62,6 +62,25 @@
 * **观测**：统计随主循环打印（eval/pass/warn/block/shadow_block/budget/halted）。
 * **验证**：`./scripts/test.sh` 覆盖两种构建形态（引擎形态需 omni-rt-engine 访问权）。
 
+## 运行
+
+`scripts/counterctl.sh` 负责进程生命周期，建立在 app 的运行约定上：stdout 就绪行
+（`M4 启动：ingress <addr>`）/ stderr 运行日志 / SIGTERM 逐级排空优雅停机 /
+SIGUSR1 风控规则热更：
+
+```sh
+cp configs/counter.conf.example configs/counter.conf   # 按环境修改（该路径已 gitignore）
+./scripts/counterctl.sh start     # 后台拉起并等待就绪；配置错误或 fail-fast 视为启动失败
+./scripts/counterctl.sh status    # pid / ingress / 最近统计（退出码 0 运行中，3 未运行）
+./scripts/counterctl.sh reload    # 热更风控规则包并回显结果（对应 kill -USR1）
+./scripts/counterctl.sh stop      # SIGTERM 优雅停机，超时 SIGKILL 兜底
+./scripts/counterctl.sh restart | logs | run
+```
+
+配置内相对路径（如 `wal.path = data/counter.wal`）以 `COUNTER_HOME`（默认仓根）为
+基准；pid 与日志在 `run/`。容器 / systemd 托管用 `run`（前台 exec）模式，单元示例见
+[configs/counter.service.example](configs/counter.service.example)。
+
 ## 依赖与验证
 
 分层消费（均 git tag 固版）：

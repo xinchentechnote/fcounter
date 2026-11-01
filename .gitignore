@@ -1,1 +1,5 @@
 target/
+# counterctl 运行目录（pid + 日志）与 WAL 数据；部署配置随环境不入库（示例见 configs/*.example）
+/run/
+/data/
+/configs/counter.conf

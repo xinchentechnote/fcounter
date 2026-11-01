@@ -1,0 +1,28 @@
+# systemd 单元示例：拷贝为 /etc/systemd/system/counter.service 并按环境修改路径/用户。
+# counterctl.sh run 以 exec 替换 shell，systemd 直接持有进程；
+# 优雅停机靠 SIGTERM（TimeoutStopSec 内未退出则 SIGKILL 兜底）；
+# 风控规则热更：systemctl reload counter（映射为 SIGUSR1）。
+# CPU 绑核由配置 [app] pin.* 控制，不在此处 CPUAffinity。
+
+[Unit]
+Description=fcounter — FB-SDK 极速柜台
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=counter
+Group=counter
+WorkingDirectory=/opt/fcounter
+ExecStart=/opt/fcounter/scripts/counterctl.sh run --config /opt/fcounter/configs/counter.conf
+ExecReload=/bin/kill -USR1 $MAINPID
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=2
+# 标准输出仅就绪行（counterctl 亦将 stdout/stderr 落 run/ 下；journal 可直接观察 stderr 日志）
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

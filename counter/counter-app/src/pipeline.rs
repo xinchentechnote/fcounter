@@ -643,9 +643,17 @@ pub fn core_loop_real(
     let mut req_batch = [PipeEvent::default(); 32];
     let mut rep_batch = [PipeEvent::default(); 32];
     let mut publish = 0u32;
+    let mut wal_failed = false;
 
     loop {
         let mut did_work = false;
+        if !wal_failed {
+            if let Err(e) = wal.check_health() {
+                wal_failed = true;
+                logln!("[fatal] WAL 组提交失败，停止接收新申报：{e}");
+                SHUTDOWN.store(true, Ordering::Release);
+            }
+        }
 
         // ⓪ 查询请求（M4e 冷路径）：限额处理，快照自 Core 独占的 OrderManager
         for _ in 0..QUERIES_PER_ITER {
@@ -695,6 +703,11 @@ pub fn core_loop_real(
             for ev in &mut req_batch[..n] {
                 stats.orders_in += 1;
                 did_work = true;
+                if wal_failed {
+                    // WAL 已失效：只为完成终结协议排空输入，不再改变订单状态、回 SDK
+                    // 受理或转发交易所。客户端连接随后随进程停机断开，可安全重试。
+                    continue;
+                }
                 match ev.req {
                     ReqPayload::Nos(m) => {
                         let fixed_px = sse_mapping::dec_to_fixed(m.price, -4);

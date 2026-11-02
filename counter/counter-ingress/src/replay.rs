@@ -48,8 +48,7 @@ impl ReplayStore {
     /// 返回实际回放的起点：窗口已滑过 `from` 时 > from（调用方以此回
     /// `ReportSyncRsp` 状态码 5 语义）。
     pub fn replay_from(&self, from: u64, mut sink: impl FnMut(&[u8])) -> u64 {
-        let window_start = self.head.saturating_sub(self.buf.len() as u64);
-        let start = from.max(window_start);
+        let (start, _) = self.replay_bounds(from);
         let mut seq = start;
         while seq < self.head {
             let idx = (seq as usize - 1) & (self.buf.len() - 1);
@@ -59,6 +58,15 @@ impl ReplayStore {
             seq += 1;
         }
         start
+    }
+
+    /// 计算补发边界，返回 `(实际起点, 当前最大序号)`。
+    ///
+    /// 实际起点至少为 1；请求已早于留存窗口时推进到窗口最早序号。当前尚无回报时
+    /// 最大序号为 0。
+    pub fn replay_bounds(&self, from: u64) -> (u64, u64) {
+        let window_start = self.head.saturating_sub(self.buf.len() as u64).max(1);
+        (from.max(1).max(window_start), self.head.saturating_sub(1))
     }
 }
 
@@ -103,5 +111,15 @@ mod tests {
         let mut got = Vec::new();
         assert_eq!(r.replay_from(1, |f| got.push(f.to_vec())), 1);
         assert!(got.is_empty());
+    }
+
+    #[test]
+    fn zero_start_is_normalized() {
+        let mut r = ReplayStore::new(4);
+        assert!(r.push(1, b"f1"));
+        let mut got = Vec::new();
+        assert_eq!(r.replay_from(0, |f| got.push(f.to_vec())), 1);
+        assert_eq!(got, vec![b"f1".to_vec()]);
+        assert_eq!(r.replay_bounds(0), (1, 1));
     }
 }

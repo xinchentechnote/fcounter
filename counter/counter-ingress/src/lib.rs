@@ -20,6 +20,7 @@ use fcp_proto::session::query_account_rsp::QueryAccountRsp;
 use fcp_proto::session::query_order_rsp::QueryOrderRsp;
 use fcp_proto::session::query_position_rsp::QueryPositionRsp;
 use fcp_proto::session::query_trade_rsp::QueryTradeRsp;
+use fcp_proto::session::report_sync_rsp::ReportSyncRsp;
 use fcp_proto::types::*;
 use fcp_proto::{decode, encode_tlv_frame, Incoming, SessionMsg};
 use fcp_proto::{Decimal, Timestamp};
@@ -63,6 +64,8 @@ pub struct IngressCfg {
 
 /// 回报下发队列水位（同步有界通道；满 = 慢消费者，按决策 #9 断开 + ReplayStore 续传）。
 const REPORT_QUEUE_CAP: usize = 4096;
+/// 查询成功但无匹配记录；应答中的业务字段为零值，仅 `is_last` 有效。
+const QUERY_STATUS_NO_DATA: u16 = 1;
 
 /// 活动连接句柄：有界扇出队列 + 强断用 socket 克隆。
 struct ConnHandle {
@@ -241,6 +244,9 @@ impl IngressServer {
     ///
     /// 返回分配的 SeqNum。无活动连接时仍入缓存（供后续续传）。
     pub fn broadcast(&self, report: Report) -> u64 {
+        // 序号分配也置于发布临界区内；即使未来出现多个 broadcast 调用线程，
+        // ReplayStore 的追加顺序仍与 SeqNum 一致。
+        let mut replay = self.replay.lock().unwrap();
         let seq = self.report_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let mut frame = Vec::new();
         match &report {
@@ -257,23 +263,29 @@ impl IngressServer {
                 encode_fastpath_frame(&m, &mut frame, false);
             }
         }
-        self.replay.lock().unwrap().push(seq, &frame);
+        // 固定锁序 replay → conns，并覆盖“缓存追加 + 实时扇出”：与登录时的
+        // “缓存补发 + 注册连接”形成原子边界，避免边界回报重复或遗漏。
+        assert!(replay.push(seq, &frame), "ReplayStore 序号必须连续");
         // 扇出：try_send 非阻塞；队列满 = 慢消费者 → shutdown 断开（决策 #9：
         // 回报不可丢、不可阻塞扇出——续传由 ReplayStore 兜底）
         let mut kicked: Vec<u64> = Vec::new();
         {
             let mut conns = self.conns.lock().unwrap();
             for (id, conn) in conns.iter() {
-                if let Err(std::sync::mpsc::TrySendError::Full(_)) = conn.tx.try_send(frame.clone())
-                {
-                    let _ = conn.sock.shutdown(std::net::Shutdown::Both);
-                    kicked.push(*id);
+                match conn.tx.try_send(frame.clone()) {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::TrySendError::Full(_))
+                    | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                        let _ = conn.sock.shutdown(std::net::Shutdown::Both);
+                        kicked.push(*id);
+                    }
                 }
             }
             for id in &kicked {
                 conns.remove(id);
             }
         }
+        drop(replay);
         if !kicked.is_empty() {
             eprintln!("[ingress] 慢消费者断开（队列水位超限）：conn {kicked:?}");
         }
@@ -329,25 +341,20 @@ fn serve_connection<H: IngressHandler>(
     conns: &Arc<Mutex<HashMap<u64, ConnHandle>>>,
     next_conn_id: &Arc<AtomicU64>,
 ) {
-    // 注册到扇出注册表（自有有界通道 + 强断句柄）
+    // 每连接单 writer：登录应答、补发、查询和实时回报均经同一队列，避免克隆 socket
+    // 上并发 write_all 导致帧字节交错。只有 Logon 成功后才加入实时回报扇出表。
     let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
     let (conn_tx, conn_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(REPORT_QUEUE_CAP);
     let kick_sock = stream.try_clone().expect("socket clone");
-    conns.lock().unwrap().insert(
-        conn_id,
-        ConnHandle {
-            tx: conn_tx,
-            sock: kick_sock,
-        },
-    );
     stream.set_nodelay(true).ok();
     stream
         .set_read_timeout(Some(Duration::from_millis(20)))
         .ok();
 
-    // 回报下发线程：broadcast 帧一到即写 socket（收发解耦——原实现在读循环
-    // 轮询间隙顺手写，回报延迟被 20ms 读超时支配）
+    // 唯一 socket writer：所有出向帧按入队顺序串行写出。
     if let Ok(mut wstream) = stream.try_clone() {
+        // 防止失速客户端让 writer 永久阻塞，进而填满有界队列并卡住登录补发/实时扇出。
+        wstream.set_write_timeout(Some(Duration::from_secs(2))).ok();
         let conns = Arc::clone(conns);
         let _ = std::thread::Builder::new()
             .name(format!("ingress-wr-{conn_id}"))
@@ -397,9 +404,8 @@ fn serve_connection<H: IngressHandler>(
                                     };
                                     let mut out = Vec::new();
                                     encode_tlv_frame(0x0047, &deny, &mut out, false);
-                                    let _ = stream.write_all(&out);
+                                    let _ = conn_tx.send(out);
                                     eprintln!("[ingress] 登录认证失败（token 不匹配），断开");
-                                    conns.lock().unwrap().remove(&conn_id);
                                     return;
                                 }
                                 let rsp = LogonRsp {
@@ -423,19 +429,34 @@ fn serve_connection<H: IngressHandler>(
                                 };
                                 let mut out = Vec::new();
                                 encode_tlv_frame(0x0047, &rsp, &mut out, false);
-                                if stream.write_all(&out).is_err() {
-                                    conns.lock().unwrap().remove(&conn_id);
-                                    return;
+                                // 持有 ReplayStore 锁完成续传并注册，和 broadcast 的
+                                // replay→conns 锁顺序一致，保证“缓存补发末尾/实时扇出开头”无缝。
+                                {
+                                    let store = replay.lock().unwrap();
+                                    if conn_tx.send(out).is_err() {
+                                        return;
+                                    }
+                                    if logon.last_report_seq > 0 {
+                                        let from = logon.last_report_seq.saturating_add(1);
+                                        let mut send_failed = false;
+                                        store.replay_from(from, |frame| {
+                                            if conn_tx.send(frame.to_vec()).is_err() {
+                                                send_failed = true;
+                                            }
+                                        });
+                                        if send_failed {
+                                            return;
+                                        }
+                                    }
+                                    conns.lock().unwrap().insert(
+                                        conn_id,
+                                        ConnHandle {
+                                            tx: conn_tx.clone(),
+                                            sock: kick_sock.try_clone().expect("socket clone"),
+                                        },
+                                    );
                                 }
                                 logged_in = true;
-                                // 断线续传：LastReportSeq > 0 → 从 N+1 重发缓存帧
-                                if logon.last_report_seq > 0 {
-                                    let store = replay.lock().unwrap();
-                                    let from = logon.last_report_seq + 1;
-                                    store.replay_from(from, |frame| {
-                                        let _ = stream.write_all(frame);
-                                    });
-                                }
                             }
                             Ok(Incoming::Session(SessionMsg::SchemaNegotiate(_))) => {
                                 let rsp = fcp_proto::session::negotiate::SchemaNegotiateRsp {
@@ -445,18 +466,72 @@ fn serve_connection<H: IngressHandler>(
                                 };
                                 let mut out = Vec::new();
                                 encode_tlv_frame(0x004E, &rsp, &mut out, false);
-                                let _ = stream.write_all(&out);
+                                if conn_tx.send(out).is_err() {
+                                    conns.lock().unwrap().remove(&conn_id);
+                                    return;
+                                }
                             }
                             Ok(Incoming::Session(SessionMsg::ReportSync(sync))) => {
-                                // 会话中缺口补发：从 FromSeqNum 起重放缓存帧
+                                if !logged_in {
+                                    continue;
+                                }
+                                // 会话中缺口补发：先应答实际窗口，再按原 SeqNum 重放。
                                 let store = replay.lock().unwrap();
                                 let from = sync.from_seq_num;
-                                store.replay_from(from, |frame| {
-                                    let _ = stream.write_all(frame);
+                                let (actual_from, to) = store.replay_bounds(from);
+                                let insufficient = actual_from > from.max(1);
+                                let rsp = ReportSyncRsp {
+                                    session_status: if insufficient {
+                                        SessionStatus::RETENTION_INSUFFICIENT
+                                    } else {
+                                        SessionStatus::SUCCESS
+                                    },
+                                    from_seq_num: Some(actual_from),
+                                    to_seq_num: Some(to),
+                                    text: insufficient.then_some("retention window insufficient"),
+                                };
+                                let mut out = Vec::new();
+                                encode_tlv_frame(0x004B, &rsp, &mut out, false);
+                                if conn_tx.send(out).is_err() {
+                                    conns.lock().unwrap().remove(&conn_id);
+                                    return;
+                                }
+                                let mut send_failed = false;
+                                store.replay_from(actual_from, |frame| {
+                                    if conn_tx.send(frame.to_vec()).is_err() {
+                                        send_failed = true;
+                                    }
                                 });
+                                if send_failed {
+                                    conns.lock().unwrap().remove(&conn_id);
+                                    return;
+                                }
                             }
                             Ok(Incoming::Session(SessionMsg::QueryAccount(q))) => {
+                                if !logged_in {
+                                    continue;
+                                }
                                 let snaps = handler.query_account(q.account_id);
+                                if snaps.is_empty() {
+                                    let rsp = QueryAccountRsp {
+                                        session_status: QUERY_STATUS_NO_DATA,
+                                        account_id: q.account_id,
+                                        market: Market::from_raw(0),
+                                        available: Decimal::new(0, -4),
+                                        frozen: Decimal::new(0, -4),
+                                        total_equity: Decimal::new(0, -4),
+                                        currency: None,
+                                        is_last: true,
+                                        text: Some("no data"),
+                                    };
+                                    let mut out = Vec::new();
+                                    encode_tlv_frame(0x0051, &rsp, &mut out, false);
+                                    if conn_tx.send(out).is_err() {
+                                        conns.lock().unwrap().remove(&conn_id);
+                                        return;
+                                    }
+                                    continue;
+                                }
                                 for (i, sn) in snaps.iter().enumerate() {
                                     let rsp = QueryAccountRsp {
                                         session_status: 0,
@@ -471,14 +546,39 @@ fn serve_connection<H: IngressHandler>(
                                     };
                                     let mut out = Vec::new();
                                     encode_tlv_frame(0x0051, &rsp, &mut out, false);
-                                    if stream.write_all(&out).is_err() {
+                                    if conn_tx.send(out).is_err() {
                                         conns.lock().unwrap().remove(&conn_id);
                                         return;
                                     }
                                 }
                             }
                             Ok(Incoming::Session(SessionMsg::QueryPosition(q))) => {
+                                if !logged_in {
+                                    continue;
+                                }
                                 let snaps = handler.query_position(q.account_id, q.security_id);
+                                if snaps.is_empty() {
+                                    let rsp = QueryPositionRsp {
+                                        session_status: QUERY_STATUS_NO_DATA,
+                                        account_id: q.account_id,
+                                        security_id: q.security_id,
+                                        market: Market::from_raw(0),
+                                        total_qty: 0,
+                                        leaves_qty: 0,
+                                        frozen_qty: 0,
+                                        cost_price: Decimal::new(0, -4),
+                                        market_px: None,
+                                        pnl: None,
+                                        is_last: true,
+                                    };
+                                    let mut out = Vec::new();
+                                    encode_tlv_frame(0x0053, &rsp, &mut out, false);
+                                    if conn_tx.send(out).is_err() {
+                                        conns.lock().unwrap().remove(&conn_id);
+                                        return;
+                                    }
+                                    continue;
+                                }
                                 for (i, sn) in snaps.iter().enumerate() {
                                     let rsp = QueryPositionRsp {
                                         session_status: 0,
@@ -495,14 +595,40 @@ fn serve_connection<H: IngressHandler>(
                                     };
                                     let mut out = Vec::new();
                                     encode_tlv_frame(0x0053, &rsp, &mut out, false);
-                                    if stream.write_all(&out).is_err() {
+                                    if conn_tx.send(out).is_err() {
                                         conns.lock().unwrap().remove(&conn_id);
                                         return;
                                     }
                                 }
                             }
                             Ok(Incoming::Session(SessionMsg::QueryOrder(q))) => {
+                                if !logged_in {
+                                    continue;
+                                }
                                 let snaps = handler.query_order(q.cl_ord_id);
+                                if snaps.is_empty() {
+                                    let rsp = QueryOrderRsp {
+                                        session_status: QUERY_STATUS_NO_DATA,
+                                        cl_ord_id: q.cl_ord_id,
+                                        security_id: 0,
+                                        market: Market::from_raw(0),
+                                        side: Side::from_raw(0),
+                                        ord_status: OrdStatus::from_raw(0),
+                                        price: Decimal::new(0, -4),
+                                        order_qty: 0,
+                                        cum_qty: 0,
+                                        leaves_qty: 0,
+                                        transact_time: Timestamp(0),
+                                        is_last: true,
+                                    };
+                                    let mut out = Vec::new();
+                                    encode_tlv_frame(0x0055, &rsp, &mut out, false);
+                                    if conn_tx.send(out).is_err() {
+                                        conns.lock().unwrap().remove(&conn_id);
+                                        return;
+                                    }
+                                    continue;
+                                }
                                 for (i, sn) in snaps.iter().enumerate() {
                                     let rsp = QueryOrderRsp {
                                         session_status: 0,
@@ -520,14 +646,38 @@ fn serve_connection<H: IngressHandler>(
                                     };
                                     let mut out = Vec::new();
                                     encode_tlv_frame(0x0055, &rsp, &mut out, false);
-                                    if stream.write_all(&out).is_err() {
+                                    if conn_tx.send(out).is_err() {
                                         conns.lock().unwrap().remove(&conn_id);
                                         return;
                                     }
                                 }
                             }
                             Ok(Incoming::Session(SessionMsg::QueryTrade(q))) => {
+                                if !logged_in {
+                                    continue;
+                                }
                                 let snaps = handler.query_trade(q.cl_ord_id, q.exec_id);
+                                if snaps.is_empty() {
+                                    let rsp = QueryTradeRsp {
+                                        session_status: QUERY_STATUS_NO_DATA,
+                                        cl_ord_id: q.cl_ord_id,
+                                        exec_id: q.exec_id,
+                                        security_id: 0,
+                                        market: Market::from_raw(0),
+                                        side: Side::from_raw(0),
+                                        last_px: Decimal::new(0, -4),
+                                        last_qty: 0,
+                                        transact_time: Timestamp(0),
+                                        is_last: true,
+                                    };
+                                    let mut out = Vec::new();
+                                    encode_tlv_frame(0x0057, &rsp, &mut out, false);
+                                    if conn_tx.send(out).is_err() {
+                                        conns.lock().unwrap().remove(&conn_id);
+                                        return;
+                                    }
+                                    continue;
+                                }
                                 for (i, sn) in snaps.iter().enumerate() {
                                     let rsp = QueryTradeRsp {
                                         session_status: 0,
@@ -543,20 +693,23 @@ fn serve_connection<H: IngressHandler>(
                                     };
                                     let mut out = Vec::new();
                                     encode_tlv_frame(0x0057, &rsp, &mut out, false);
-                                    if stream.write_all(&out).is_err() {
+                                    if conn_tx.send(out).is_err() {
                                         conns.lock().unwrap().remove(&conn_id);
                                         return;
                                     }
                                 }
                             }
                             Ok(Incoming::Session(SessionMsg::Heartbeat(h))) => {
+                                if !logged_in {
+                                    continue;
+                                }
                                 // 心跳回显（§9.5；回填对端最后收到的回报序号）
                                 let rsp = Heartbeat {
                                     last_recv_seq_num: h.last_recv_seq_num,
                                 };
                                 let mut out = Vec::new();
                                 encode_tlv_frame(0x0049, &rsp, &mut out, false);
-                                if stream.write_all(&out).is_err() {
+                                if conn_tx.send(out).is_err() {
                                     conns.lock().unwrap().remove(&conn_id);
                                     return;
                                 }

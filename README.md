@@ -1,7 +1,11 @@
 # fcounter — FB-SDK 极速柜台
 
-极速柜台（Counter）本体：策略与交易所之间的**唯一必经点**。v1 覆盖沪深现货集中竞价（A 股）主链路：
-委托/撤单/成交、前置风控、资金持仓记账、双市场网关、WAL 崩溃恢复与日切。
+极速柜台（Counter）本体：策略与交易所之间的**唯一必经点**。当前代码已覆盖沪深现货
+集中竞价（A 股）的委托/撤单/成交、前置风控、资金持仓记账和双市场网关库；运行时为
+**单实例单市场**，由 `gw.exchange` 选择 SSE 或 SZSE，多市场部署需启动多个实例。
+
+本地 WAL 截断读取/重放和日切基础原语已经实现；交易所 ReportIndex 同步校正、完整日切/
+盘后对账编排，以及本文档中的性能与 soak 指标仍是待完成、待验收项。
 
 架构与开发方案见 [fjournal/design/counter-design.md](https://github.com/xinchentechnote/fjournal/blob/main/design/counter-design.md)。
 
@@ -14,13 +18,58 @@
 | `counter-ingress` | SDK 接入层：FB-SDK 服务端会话/认证/协商/回报下发 |
 | `counter-gw-sse` | 上交所网关：SSE Binary 会话层 + FB-SDK 映射 |
 | `counter-gw-szse` | 深交所网关：SZSE Binary 会话层 + FB-SDK 映射 |
-| `counter-gw-mock` | 交易所测试桩：可编程受理/成交/拒绝、回报序号连续（故障注入留 M5） |
+| `counter-gw-mock` | 交易所测试桩：沪深可编程受理/成交/拒绝；SSE 支持 ReportIndex 缺口注入 |
 | `counter-risk` | 内联前置校验：字段/涨跌停/资金/持仓/停牌/频率，fail-closed；策略风控插槽 `PreTradeRisk` |
 | `counter-risk-adapter` | 内嵌风控引擎适配层：omni-rt-engine 事前规则链 → 策略风控阶段 |
 | `counter-ledger` | 资金/持仓记账：预冻结/释放/轧差、T+1 可卖、加权平均成本价、浮动盈亏 |
-| `counter-wal` | WAL：组提交刷盘/截断恢复/日切归档 |
+| `counter-wal` | WAL：内存批队列 + 后台组提交 `sync_data`、截断恢复、日切归档原语 |
 | `counter-app` | 柜台进程组装：配置/信号/线程编排 |
 | `fbsdk-interop` | SDK ↔ 柜台互测集成测试（test-only） |
+
+## 当前运行拓扑与设计边界
+
+```text
+SDK connections
+  → ingress-conn ×N（读/会话）
+  → bounded MPSC
+  → ingest
+  → req SPSC
+  → core
+  → to_gw SPSC
+  → one configured GW（SSE 或 SZSE，收发拆分）
+  → rep SPSC
+  → core
+  → eg SPSC
+  → egress
+  → bounded per-connection queue
+  → ingress-wr ×N（写）
+```
+
+WAL 另有 `wal-flush` 后台线程。查询请求由连接线程通过消息发给 Core，Core 每轮限额处理并
+回传快照；当前没有独立的 async 查询/对账线程池。
+
+需要区分以下设计目标与当前实现：
+
+* 当前是“同步专用线程 + 有界 MPSC/SPSC 混合”，不是严格全 SPSC、无锁、零分配；
+  连接表、重放缓存和 WAL 批队列含锁，编码、查询和订单表仍存在动态分配。
+* 申报入口队列满时会自旋等待并阻塞连接，不会立即返回流控拒绝；回报出口队列满时才会
+  断开慢消费者，并依赖 ReplayStore 续传。
+* WAL 路径必填；读取/打开失败时应用拒绝启动，后台组提交每批执行 `sync_data`。异步 I/O
+  失败会被 Core 检测并触发停机，不再降级到 `/dev/null` 继续交易。
+* 网关已维护并检查 ReportIndex 游标，但重连后的交易所同步请求与状态校正尚未实现；
+  这是当前恢复链路的主要缺口。
+* ReplayStore 与回报 SeqNum 只在内存中；柜台进程重启后缓存为空且 SeqNum 从 1 重新开始，
+  因而“SDK 按 LastReportSeq 续传”当前只覆盖柜台进程存活时的连接断开。
+* `ingress.token` 已接入单 token 校验（空值仅用于本地开发免认证）；连接只在 Logon 成功后
+  加入扇出表，所有出向帧由单 writer 串行写 socket。多 token→不同账户绑定仍未实现。
+* ReportSync 会先返回实际补发范围；窗口不足时回状态 5，SDK fail-closed 通知断开，要求
+  查询/对账后重建会话。四类空查询也会返回 `status=1, is_last=true` 的终止应答。
+* SDK 的 `on_front_connected` 已等到 `LogonRsp(SUCCESS)`，但 Logon 续传没有独立的“补发
+  完成”标记；该回调不代表历史回报已全部应用，恢复完成门禁仍需补协议/编排。
+* 配置可下发多条账户绑定，但 Core/Ledger 当前是单账户模型，查询也没有真正按账户隔离；
+  多账户/PBU 部署应继续采用多实例，不能把 bindings 列表理解为多账户账本。
+* stdout 的 `M4 启动` 行只表示 ingress 已绑定，早于 GW 登录/恢复校正；它不是生产级就绪
+  门禁。停机时会排空主数据管线，但 ingress accept/连接线程未统一 join。
 
 ## 内嵌风控引擎（counter-risk-adapter，可选）
 

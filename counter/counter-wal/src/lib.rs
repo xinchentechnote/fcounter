@@ -2,7 +2,8 @@
 //!
 //! 柜台 Write-Ahead Log（counter-design.md §3.7，M6）。
 //!
-//! * **弱持久化语义**：交易所是订单状态事实源；WAL 加速恢复 + 审计，不承诺强一致
+//! * **组提交持久化语义**：交易所仍是订单状态最终事实源；每批记录写入后执行
+//!   `sync_data`，进程可在最近一次成功组提交边界恢复
 //! * 记录集（[`WalRecord`]）：入金 / 申报（含冻结）/ 成交（含结算）/ 终态（含释放）/ 日切——
 //!   重放这些操作即可重建 OrderManager 的资金/持仓/订单/成交全部状态
 //! * 帧格式：`type(1B) + payload_len(4B LE) + payload + crc32c(4B LE)`
@@ -16,7 +17,7 @@
 
 use flexbin::crc::crc32c;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -211,6 +212,7 @@ fn decode_frame(buf: &[u8]) -> Option<(WalRecord, usize)> {
 pub struct WalWriter {
     file: Mutex<File>,
     queue: Arc<(Mutex<Vec<Vec<u8>>>, AtomicBool)>,
+    error: Arc<Mutex<Option<String>>>,
     handle: Option<std::thread::JoinHandle<()>>,
     path: PathBuf,
 }
@@ -224,6 +226,7 @@ impl WalWriter {
     /// 保证 stop 前入队的记录全部按入队顺序落盘（前置条件：调用 stop 前生产方已停）。
     fn spawn_flusher(
         queue: Queue,
+        error: Arc<Mutex<Option<String>>>,
         mut file: File,
         flush_interval_ms: u64,
     ) -> std::thread::JoinHandle<()> {
@@ -237,10 +240,18 @@ impl WalWriter {
                         std::mem::take(&mut *q)
                     };
                     if !batch.is_empty() {
-                        for f in &batch {
-                            let _ = file.write_all(f);
+                        let result = (|| -> io::Result<()> {
+                            for frame in &batch {
+                                file.write_all(frame)?;
+                            }
+                            // File 本身无用户态缓冲；sync_data 建立明确的组提交持久化边界。
+                            file.sync_data()
+                        })();
+                        if let Err(e) = result {
+                            *error.lock().unwrap() = Some(e.to_string());
+                            stop.store(true, Ordering::Release);
+                            return;
                         }
-                        let _ = file.flush();
                     }
                     if stop.load(Ordering::Acquire) {
                         // 排空退出：队列已空（生产方已停）才允许返回
@@ -259,10 +270,17 @@ impl WalWriter {
         let path = path.as_ref().to_path_buf();
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let queue = Arc::new((Mutex::new(Vec::new()), AtomicBool::new(false)));
-        let handle = Self::spawn_flusher(Arc::clone(&queue), file.try_clone()?, flush_interval_ms);
+        let error = Arc::new(Mutex::new(None));
+        let handle = Self::spawn_flusher(
+            Arc::clone(&queue),
+            Arc::clone(&error),
+            file.try_clone()?,
+            flush_interval_ms,
+        );
         Ok(WalWriter {
             file: Mutex::new(file),
             queue,
+            error,
             handle: Some(handle),
             path,
         })
@@ -275,6 +293,16 @@ impl WalWriter {
         self.queue.0.lock().unwrap().push(frame);
     }
 
+    /// 检查后台组提交线程是否发生 I/O 错误。
+    ///
+    /// 调用方应在事件循环中轮询；返回错误后必须停止接收新申报，不能降级为无 WAL 运行。
+    pub fn check_health(&self) -> std::io::Result<()> {
+        match self.error.lock().unwrap().as_ref() {
+            Some(message) => Err(io::Error::other(message.clone())),
+            None => Ok(()),
+        }
+    }
+
     /// 同步刷净队列（停机前调用；此后 append 的记录在下次 flush/stop 落盘）。
     pub fn flush_now(&self) -> std::io::Result<()> {
         let batch: Vec<Vec<u8>> = {
@@ -285,7 +313,7 @@ impl WalWriter {
         for f in &batch {
             file.write_all(f)?;
         }
-        file.flush()
+        file.sync_data()
     }
 
     /// 日切归档：关闭当前文件并 rename 为 `.归档后缀`，新开空文件继续。
@@ -295,6 +323,7 @@ impl WalWriter {
     /// 归档重放会丢成交（Trade 先于 OrderSubmitted 即被丢弃）。
     pub fn rotate(&mut self, archive_suffix: &str) -> std::io::Result<()> {
         self.stop_flusher();
+        self.check_health()?;
         self.flush_now()?;
         // 刷盘线程已退出，rename 后重开文件继续
         let archived = self.path.with_extension(archive_suffix);
@@ -309,6 +338,7 @@ impl WalWriter {
         self.queue.1.store(false, Ordering::Release);
         self.handle = Some(Self::spawn_flusher(
             Arc::clone(&self.queue),
+            Arc::clone(&self.error),
             flusher_file,
             2,
         ));
@@ -323,11 +353,12 @@ impl WalWriter {
         }
     }
 
-    /// 停机：停刷盘线程（排空）→ 刷净队列 → flush 文件。文件内顺序 = 入队顺序。
+    /// 停机：停刷盘线程（排空）→ 刷净队列 → `sync_data`。文件内顺序 = 入队顺序。
     pub fn stop(&mut self) -> std::io::Result<()> {
         self.stop_flusher();
-        self.flush_now()?;
-        self.file.lock().unwrap().flush()
+        let flush_result = self.flush_now();
+        let health_result = self.check_health();
+        flush_result.and(health_result)
     }
 }
 
@@ -346,18 +377,33 @@ pub fn read_all(path: impl AsRef<Path>) -> std::io::Result<Vec<WalRecord>> {
     let mut file = File::open(path)?;
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        match decode_frame(&buf[pos..]) {
-            Some((r, n)) => {
-                out.push(r);
-                pos += n;
-            }
-            None => break, // 尾部截断/损坏：丢弃
-        }
+    Ok(decode_prefix(&buf).0)
+}
+
+/// 恢复启动用读取：返回有效记录，并把损坏/不完整尾部截断到最后一个有效帧边界。
+///
+/// 仅忽略坏尾但不截断会让后续 append 落在坏帧之后，下一次恢复仍在同一坏帧停止，
+/// 从而永久看不到新记录。本函数在返回前执行 `set_len + sync_data`，确保后续追加从
+/// 有效前缀末尾继续。返回值第二项是被截断的字节数。
+pub fn read_all_and_repair(path: impl AsRef<Path>) -> std::io::Result<(Vec<WalRecord>, u64)> {
+    let path = path.as_ref();
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    let original_len = buf.len();
+    let (records, valid_len) = decode_prefix(&buf);
+    if original_len > 0 && valid_len == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAL 非空但首帧无效，拒绝按首次启动恢复",
+        ));
     }
-    Ok(out)
+    let truncated = original_len.saturating_sub(valid_len) as u64;
+    if truncated > 0 {
+        file.set_len(valid_len as u64)?;
+        file.sync_data()?;
+    }
+    Ok((records, truncated))
 }
 
 /// BufReader 版读取（大文件场景，语义同 [`read_all`]）。
@@ -365,6 +411,10 @@ pub fn read_all_buffered(path: impl AsRef<Path>) -> std::io::Result<Vec<WalRecor
     let mut file = BufReader::new(File::open(path)?);
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
+    Ok(decode_prefix(&buf).0)
+}
+
+fn decode_prefix(buf: &[u8]) -> (Vec<WalRecord>, usize) {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < buf.len() {
@@ -376,7 +426,7 @@ pub fn read_all_buffered(path: impl AsRef<Path>) -> std::io::Result<Vec<WalRecor
             None => break,
         }
     }
-    Ok(out)
+    (out, pos)
 }
 
 #[cfg(test)]
@@ -475,6 +525,44 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0], WalRecord::Deposit { amount: 5 });
         assert_eq!(records[1], rec_submit(9));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recovery_repairs_truncated_tail_before_future_appends() {
+        let dir = std::env::temp_dir().join("wal-test-repair-tail");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wal.bin");
+        let _ = std::fs::remove_file(&path);
+
+        let mut first = Vec::new();
+        encode_frame(&rec_submit(1), &mut first);
+        let valid_len = first.len();
+        encode_frame(&rec_submit(2), &mut first);
+        first.truncate(first.len() - 3);
+        std::fs::write(&path, &first).unwrap();
+
+        let (records, truncated) = read_all_and_repair(&path).unwrap();
+        assert_eq!(records, vec![rec_submit(1)]);
+        assert_eq!(truncated as usize, first.len() - valid_len);
+        assert_eq!(std::fs::metadata(&path).unwrap().len() as usize, valid_len);
+
+        let mut writer = WalWriter::open(&path, 1).unwrap();
+        writer.append(&rec_submit(3));
+        writer.stop().unwrap();
+        assert_eq!(read_all(&path).unwrap(), vec![rec_submit(1), rec_submit(3)]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recovery_rejects_nonempty_wal_without_valid_prefix() {
+        let dir = std::env::temp_dir().join("wal-test-invalid-prefix");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wal.bin");
+        std::fs::write(&path, b"not-a-wal").unwrap();
+        let error = read_all_and_repair(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), b"not-a-wal");
         let _ = std::fs::remove_file(&path);
     }
 

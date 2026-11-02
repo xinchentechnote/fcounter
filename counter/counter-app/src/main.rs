@@ -62,17 +62,29 @@ fn main() {
     let strategy = build_strategy(&cfg.risk);
 
     // ---- WAL 恢复（§7.1：重演业务事实，全量重建订单/资金/持仓/ExecID）----
-    let records = counter_wal::read_all(&cfg.wal_path).unwrap_or_default();
+    if cfg.wal_path.is_empty() {
+        panic!("配置错误：wal.path 不能为空；柜台不允许无持久化运行");
+    }
+    let records = match counter_wal::read_all_and_repair(&cfg.wal_path) {
+        Ok((records, truncated)) => {
+            if truncated > 0 {
+                logln!("WAL 恢复：已截断损坏尾部 {truncated} 字节");
+            }
+            records
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => panic!("WAL 读取失败 {}：{e}", cfg.wal_path),
+    };
     let (mut om, fresh) = if records.is_empty() {
         // 首启：初始资金写入 WAL（重启后由 Deposit 恢复）
-        if !cfg.wal_path.is_empty() {
-            if let Ok(mut w) = WalWriter::open(&cfg.wal_path, cfg.wal_flush_interval_ms) {
-                w.append(&WalRecord::Deposit {
-                    amount: cfg.initial_cash,
-                });
-                let _ = w.stop(); // 停线程排空 + 刷净（保序）
-            }
-        }
+        let mut init_wal = WalWriter::open(&cfg.wal_path, cfg.wal_flush_interval_ms)
+            .unwrap_or_else(|e| panic!("WAL 打开失败 {}：{e}", cfg.wal_path));
+        init_wal.append(&WalRecord::Deposit {
+            amount: cfg.initial_cash,
+        });
+        init_wal
+            .stop()
+            .unwrap_or_else(|e| panic!("初始资金 WAL 持久化失败：{e}"));
         let mut om = OrderManager::new(
             securities,
             cfg.initial_cash,
@@ -98,16 +110,10 @@ fn main() {
     om.warmup_strategy();
 
     // ---- 组件 ----
-    let wal = match WalWriter::open(&cfg.wal_path, cfg.wal_flush_interval_ms) {
-        Ok(w) => Arc::new(w),
-        Err(e) => {
-            logln!(
-                "WAL 打开失败 {path}：{e}（持久化关闭，继续运行）",
-                path = cfg.wal_path
-            );
-            Arc::new(WalWriter::open("/dev/null", cfg.wal_flush_interval_ms).expect("/dev/null"))
-        }
-    };
+    let wal = Arc::new(
+        WalWriter::open(&cfg.wal_path, cfg.wal_flush_interval_ms)
+            .unwrap_or_else(|e| panic!("WAL 打开失败 {}：{e}", cfg.wal_path)),
+    );
     let ingress = Arc::new(
         IngressServer::bind(IngressCfg {
             bind_addr: cfg.ingress_bind.clone(),
@@ -120,7 +126,7 @@ fn main() {
                     account_code: b.account_code.clone(),
                 })
                 .collect(),
-            auth_token: String::new(), // 令牌认证接入在 SDK 侧补齐（SdkConfig.token 已预留）
+            auth_token: cfg.ingress_auth_token.clone(),
             trade_date: today_trade_date(),
         })
         .expect("ingress 绑定失败"),
@@ -225,7 +231,9 @@ fn main() {
             // Core 退出：stop = 停刷盘线程排空 + 刷净（文件内顺序 = 入队顺序；
             // 勿在 stop 前调 flush_now——与存活的刷盘线程并发写会乱序）
             if let Ok(mut w) = Arc::try_unwrap(deps.wal) {
-                let _ = w.stop();
+                if let Err(e) = w.stop() {
+                    logln!("WAL 停机持久化失败：{e}");
+                }
             }
             stats
         }

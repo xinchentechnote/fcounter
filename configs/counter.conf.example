@@ -13,6 +13,8 @@ ring_pow2 = 10
 
 [ingress]
 bind = 127.0.0.1:9100
+# 生产环境必须配置；空值仅用于本地开发免认证
+# token = replace-with-secret
 # 账户绑定表：id:market:code[,...]（1=沪 2=深）
 bindings = 1:1:A123456789
 
@@ -34,7 +36,7 @@ securities = 600519:100:100:18700000:15300000:0,600000:100:100:11000000:900000:0
 
 [wal]
 path = data/counter.wal
-flush_interval_ms = 20
+flush_interval_ms = 20 # 每批 write_all + sync_data
 
 # ---- 策略风控（内嵌 omni-rt-engine，见 counter-risk-adapter）----
 # 是否内嵌由两层配置控制：

@@ -133,6 +133,8 @@ pub struct Config {
 
     /// Ingress 监听地址
     pub ingress_bind: String,
+    /// Ingress 登录令牌（空 = 仅限本地开发环境的免认证模式）
+    pub ingress_auth_token: String,
     /// 账户绑定表
     pub bindings: Vec<BindingConf>,
 
@@ -158,7 +160,7 @@ pub struct Config {
     /// 证券静态表（风控依据；缺项证券 fail-closed 拒绝）
     pub securities: Vec<SecurityConf>,
 
-    /// WAL 文件路径（空 = 关闭持久化）
+    /// WAL 文件路径（必填；打开失败时柜台拒绝启动）
     pub wal_path: String,
     /// WAL 组提交刷盘间隔（ms）
     pub wal_flush_interval_ms: u64,
@@ -175,6 +177,7 @@ impl Default for Config {
             pin_core: None,
             pin_gw: None,
             ingress_bind: "127.0.0.1:9100".to_string(),
+            ingress_auth_token: String::new(),
             bindings: vec![BindingConf {
                 account_id: 1,
                 market_raw: 1,
@@ -241,6 +244,7 @@ impl Config {
             pin_core: conf.get_opt_u64("pin.core"),
             pin_gw: conf.get_opt_u64("pin.gw"),
             ingress_bind: conf.get_str("ingress.bind", &d.ingress_bind),
+            ingress_auth_token: conf.get_str("ingress.token", &d.ingress_auth_token),
             bindings: conf
                 .get("ingress.bindings")
                 .map(parse_bindings)
@@ -276,10 +280,11 @@ mod tests {
 
     #[test]
     fn parse_sections_and_lists() {
-        let text = "# 注释\n[app]\nduration_ms = 500\n\n[ingress]\nbind = 127.0.0.1:9100\nbindings = 1:1:A123456789,2:2:B987\n\n[core]\nsecurities = 600000:100:1:9999999999:1:0,600519:100:100:210000000000:1:0\n";
+        let text = "# 注释\n[app]\nduration_ms = 500\n\n[ingress]\nbind = 127.0.0.1:9100\ntoken = secret\nbindings = 1:1:A123456789,2:2:B987\n\n[core]\nsecurities = 600000:100:1:9999999999:1:0,600519:100:100:210000000000:1:0\n";
         let c = FlatConf::parse(text).unwrap();
         let cfg = Config::from_conf(&c);
         assert_eq!(cfg.duration_ms, 500);
+        assert_eq!(cfg.ingress_auth_token, "secret");
         assert_eq!(cfg.bindings.len(), 2);
         assert_eq!(cfg.bindings[1].account_code, "B987");
         assert_eq!(cfg.bindings[1].market_raw, 2);

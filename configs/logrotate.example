@@ -1,0 +1,15 @@
+# logrotate 示例：拷贝为 /etc/logrotate.d/counter 并按环境修改路径与频率。
+# counterctl 以追加模式写 counter.err、每轮启动截断 counter.out——
+# copytruncate 使进程无需重开日志文件（counter-app 不感知轮转）。
+
+/opt/fcounter/run/counter.err /opt/fcounter/run/counter.out {
+    daily
+    maxsize 100M
+    rotate 14
+    copytruncate
+    compress
+    delaycompress
+    missingok
+    notifempty
+    dateext
+}

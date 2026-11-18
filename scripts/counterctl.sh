@@ -7,8 +7,8 @@
 #   停机：SIGTERM 或 SIGINT → 逐级排空 → 「==== M4 运行总结 ====」。热线程为忙轮询
 #         设计，超时须 SIGKILL 兜底（可能丢失 ≤ wal.flush_interval_ms 的未刷盘记录）
 #   热更：SIGUSR1 → 重载风控规则包，结果打「[risk] 规则热更成功 / 失败 / 超时」
-#   配置：解析或读取失败时 app **不退出**，回退默认值继续运行——本脚本视其为启动
-#         失败并终止进程，避免带病上线
+#   配置：解析或读取失败时 app 直接退出（fail-fast，不带病运行）；未知 CLI 参数同。
+#         本脚本对 stderr 的配置错误扫描为旧版二进制（回退默认值）兜底
 #   路径：配置内相对路径（如 wal.path = data/counter.wal）以进程 cwd 为基准，
 #         本脚本统一 cd 到 COUNTER_HOME 再拉起
 #
@@ -125,7 +125,7 @@ cmd_start() {
             sleep 0.5
             kill -9 "$pid" 2>/dev/null || true
             rm -f "$PIDFILE"
-            echo "counterctl: 配置有误——counter-app 会回退默认值带病运行，已终止：" >&2
+            echo "counterctl: 配置有误（旧版 app 会回退默认值带病运行），已终止：" >&2
             new_lines "$ERR" "$base" | grep "配置解析错误\|配置读取失败" >&2
             exit 1
         fi

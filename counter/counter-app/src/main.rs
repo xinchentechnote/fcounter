@@ -453,6 +453,8 @@ where
 }
 
 /// 命令行与配置文件合并，优先级：默认值 < 配置文件 < 命令行。
+/// 任何配置层面的异常（文件不可读 / 解析失败 / 参数缺值或非法）一律 fail-fast：
+/// 静默回退默认值等于在交易链路上带病运行。
 fn load_config() -> Config {
     let args: Vec<String> = std::env::args().collect();
     let take_value = |i: &mut usize| -> Option<String> {
@@ -464,15 +466,25 @@ fn load_config() -> Config {
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--config" {
-            if let Some(path) = take_value(&mut i) {
-                match std::fs::read_to_string(&path) {
-                    Ok(text) => match FlatConf::parse(&text) {
-                        Ok(c) => cfg = Config::from_conf(&c),
-                        Err(e) => {
-                            logln!("配置解析错误（第 {} 行）：{}，使用默认值", e.line, e.msg)
-                        }
-                    },
-                    Err(e) => logln!("配置读取失败 {path}：{e}，使用默认值"),
+            let path = take_value(&mut i).unwrap_or_else(|| {
+                logln!("--config 缺少文件路径，进程退出（fail-fast）");
+                std::process::exit(1);
+            });
+            match std::fs::read_to_string(&path) {
+                Ok(text) => match FlatConf::parse(&text) {
+                    Ok(c) => cfg = Config::from_conf(&c),
+                    Err(e) => {
+                        logln!(
+                            "配置解析错误 {path}（第 {} 行）：{}，进程退出（fail-fast）",
+                            e.line,
+                            e.msg
+                        );
+                        std::process::exit(1);
+                    }
+                },
+                Err(e) => {
+                    logln!("配置读取失败 {path}：{e}，进程退出（fail-fast）");
+                    std::process::exit(1);
                 }
             }
         }
@@ -485,11 +497,13 @@ fn load_config() -> Config {
             "--config" => {
                 let _ = take_value(&mut i);
             }
-            "--duration-ms" => {
-                if let Some(v) = take_value(&mut i).and_then(|v| v.parse().ok()) {
-                    cfg.duration_ms = v;
+            "--duration-ms" => match take_value(&mut i).and_then(|v| v.parse::<u64>().ok()) {
+                Some(v) => cfg.duration_ms = v,
+                None => {
+                    logln!("--duration-ms 需要一个非负整数参数，进程退出（fail-fast）");
+                    std::process::exit(1);
                 }
-            }
+            },
             "--help" | "-h" => {
                 logln!(
                     "用法：counter-app [--config <file>] [--duration-ms N]\n\
@@ -497,7 +511,10 @@ fn load_config() -> Config {
                 );
                 std::process::exit(0);
             }
-            other => logln!("未知参数 {other}（--help 查看用法）"),
+            other => {
+                logln!("未知参数 {other}（--help 查看用法），进程退出（fail-fast）");
+                std::process::exit(1);
+            }
         }
         i += 1;
     }

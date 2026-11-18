@@ -105,7 +105,7 @@ WAL 另有 `wal-flush` 后台线程。查询请求由连接线程通过消息发
 
 * **上线节奏**：`shadow` 双跑观察（`shadow_block` 计数，不拒单）→ `enforce`。
 * **拒绝码**：引擎 Block `0x0006`（`RiskBlocked{rule_id}`）/ 预算超限 `0x0007` / Kill-Switch `0x0008`。
-* **热更**：`kill -USR1 <pid>` 重读规则包；加载失败保旧包（fail-safe），结果写 stderr。
+* **热更**：`./scripts/counterctl.sh reload`（即 `kill -USR1 <pid>`）重读规则包；加载失败保旧包（fail-safe），结果写 stderr 并由 counterctl 回显。
 * **指令**：规则可下发 KillSwitch / BlockSecurity / FreezeInflow / Bypass 等，
   enforce 模式下适配层直接落地语义，并透传 Core 冷路径日志；CancelAllOrders 编排待接。
 * **观测**：统计随主循环打印（eval/pass/warn/block/shadow_block/budget/halted）。

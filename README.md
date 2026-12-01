@@ -68,6 +68,9 @@ WAL 另有 `wal-flush` 后台线程。查询请求由连接线程通过消息发
   完成”标记；该回调不代表历史回报已全部应用，恢复完成门禁仍需补协议/编排。
 * 配置可下发多条账户绑定，但 Core/Ledger 当前是单账户模型，查询也没有真正按账户隔离；
   多账户/PBU 部署应继续采用多实例，不能把 bindings 列表理解为多账户账本。
+* 单进程单市场：`[gw] exchange` 决定进程接入哪个交易所，沪深同时在线 = 双进程双账本。
+  「单进程双交易所（两根网关线程 + core 按市场路由、账本统一）」的演进方案见
+  [fjournal/design/counter-multi-market.md](https://github.com/xinchentechnote/fjournal/blob/main/design/counter-multi-market.md)（待评审/未实施）。
 * stdout 的 `M4 启动` 行只表示 ingress 已绑定，早于 GW 登录/恢复校正；它不是生产级就绪
   门禁。停机时会排空主数据管线，但 ingress accept/连接线程未统一 join。
 

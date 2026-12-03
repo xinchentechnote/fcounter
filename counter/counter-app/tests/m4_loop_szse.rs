@@ -85,7 +85,7 @@ fn m4_app_szse_pipeline_loop() {
         format!(
             "[app]\nduration_ms = 20000\nprint_interval_ms = 1000\n\n\
              [ingress]\nbind = 127.0.0.1:0\nbindings = 1:2:B987654321\n\n\
-             [gw]\nexchange = szse\naddr = {}\naccount = 20002\n\n\
+             [gw.szse]\naddr = {}\naccount = 20002\n\n\
              [core]\ninitial_cash = 1000000000000\nsecurities = 1:100:100:9999999999:1:0\n\n\
              [wal]\npath = {}/m4szse.wal\n",
             mock.addr(),

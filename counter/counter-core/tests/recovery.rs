@@ -60,15 +60,17 @@ fn gen_business(w: &mut WalWriter, om: &mut OrderManager) {
     ));
     w.append(&WalRecord::OrderSubmitted {
         cl_ord_id: 1,
+        market: 1,
         security_id: 600519,
         side: 1,
         price: PX,
         qty: 1000,
     });
-    om.on_exchange_confirm(1, 0, 1000, 0, 1);
-    om.on_exchange_trade(1, 1000, PX, 2).unwrap();
+    om.on_exchange_confirm(1, 1, 0, 1000, 0, 1);
+    om.on_exchange_trade(1, 1, 1000, PX, 2).unwrap();
     w.append(&WalRecord::Trade {
         cl_ord_id: 1,
+        market: 1,
         exec_id: 1,
         qty: 1000,
         px: PX,
@@ -82,23 +84,26 @@ fn gen_business(w: &mut WalWriter, om: &mut OrderManager) {
     ));
     w.append(&WalRecord::OrderSubmitted {
         cl_ord_id: 2,
+        market: 1,
         security_id: 600519,
         side: 1,
         price: PX,
         qty: 1000,
     });
-    om.on_exchange_confirm(2, 0, 1000, 0, 3);
-    om.on_exchange_trade(2, 400, PX, 4).unwrap();
+    om.on_exchange_confirm(1, 2, 0, 1000, 0, 3);
+    om.on_exchange_trade(1, 2, 400, PX, 4).unwrap();
     w.append(&WalRecord::Trade {
         cl_ord_id: 2,
+        market: 1,
         exec_id: 2,
         qty: 400,
         px: PX,
         ts: 4,
     });
-    om.on_exchange_confirm(2, 4, 600, 0, 5);
+    om.on_exchange_confirm(1, 2, 4, 600, 0, 5);
     w.append(&WalRecord::OrderFinal {
         cl_ord_id: 2,
+        market: 1,
         kind: 4,
         leaves: 600,
     });
@@ -129,8 +134,11 @@ fn wal_crash_recovery_state_consistent() {
     // 状态一致
     assert_eq!(state_digest(&om), state_digest(&rebuilt));
     // 关键不变量抽查
-    assert_eq!(rebuilt.find_order(1).unwrap().state, OrderState::Filled);
-    assert_eq!(rebuilt.find_order(2).unwrap().state, OrderState::Cancelled);
+    assert_eq!(rebuilt.find_order(1, 1).unwrap().state, OrderState::Filled);
+    assert_eq!(
+        rebuilt.find_order(1, 2).unwrap().state,
+        OrderState::Cancelled
+    );
     let p = rebuilt.ledger().position(600519);
     assert_eq!(p.total_qty, 1400, "1000 全量成交 + 400 部分成交");
     assert_eq!(
@@ -145,9 +153,9 @@ fn wal_crash_recovery_state_consistent() {
         rebuilt.submit_order(&order(3, 100)),
         SubmitOutcome::Accept
     ));
-    rebuilt.on_exchange_confirm(3, 0, 100, 0, 9);
-    rebuilt.on_exchange_trade(3, 100, PX, 10).unwrap();
-    assert_eq!(rebuilt.find_order(3).unwrap().state, OrderState::Filled);
+    rebuilt.on_exchange_confirm(1, 3, 0, 100, 0, 9);
+    rebuilt.on_exchange_trade(1, 3, 100, PX, 10).unwrap();
+    assert_eq!(rebuilt.find_order(1, 3).unwrap().state, OrderState::Filled);
     assert_eq!(
         rebuilt.ledger().position(600519).total_qty,
         1500,
@@ -186,7 +194,7 @@ fn day_roll_cycle_with_archive() {
     let p = rebuilt.ledger().position(600519);
     assert_eq!(p.total_qty, 1400);
     assert_eq!(p.available_qty(), 1400, "日切后 T+1 买入晋升为可卖");
-    assert!(rebuilt.find_order(1).is_none(), "缓存清空");
+    assert!(rebuilt.find_order(1, 1).is_none(), "缓存清空");
 
     // 对账汇总（文本非空且含关键字段）
     let summary = daily_summary(&rebuilt);
@@ -213,6 +221,7 @@ fn truncated_tail_recovery() {
     });
     w.append(&WalRecord::OrderSubmitted {
         cl_ord_id: 1,
+        market: 1,
         security_id: 600519,
         side: 1,
         price: PX,
@@ -220,6 +229,7 @@ fn truncated_tail_recovery() {
     });
     w.append(&WalRecord::Trade {
         cl_ord_id: 1,
+        market: 1,
         exec_id: 1,
         qty: 500,
         px: PX,
@@ -228,6 +238,7 @@ fn truncated_tail_recovery() {
     // 第 4 帧：先编码完整帧，截取前 8 字节追加（模拟写一半）
     w.append(&WalRecord::Trade {
         cl_ord_id: 1,
+        market: 1,
         exec_id: 2,
         qty: 500,
         px: PX,

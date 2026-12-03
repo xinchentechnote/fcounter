@@ -253,18 +253,19 @@ pub fn gw_loop_sse(
     cfg: SseSessionCfg,
     trade_date: u32,
     rings: &Arc<PipelineRings>,
+    idx: usize,
     term: &'static Termination,
 ) -> u64 {
     let mut total = 0u64;
     let mut backoff = Duration::from_secs(1);
     loop {
         if SHUTDOWN.load(Ordering::Relaxed) {
-            term.gw_rep_done.store(true, Ordering::Release);
+            term.gw_rep_done[idx].store(true, Ordering::Release);
             return total;
         }
         let session = loop {
             if SHUTDOWN.load(Ordering::Relaxed) {
-                term.gw_rep_done.store(true, Ordering::Release);
+                term.gw_rep_done[idx].store(true, Ordering::Release);
                 return total;
             }
             match SseGwSession::connect(addr, cfg.clone(), trade_date) {
@@ -296,16 +297,16 @@ pub fn gw_loop_sse(
                 let send_done = Arc::clone(&send_done);
                 let cfg = cfg.clone();
                 let rings = Arc::clone(rings);
-                move || gw_sse_recv_loop(&mut recv_half, &cfg, &rings, &send_done)
+                move || gw_sse_recv_loop(&mut recv_half, &cfg, idx, &rings, &send_done)
             })
             .expect("gw-sse-recv 线程创建失败");
 
-        let (sent, normal) = gw_sse_send_loop(&mut send_half, &cfg, rings, term, &send_done);
+        let (sent, normal) = gw_sse_send_loop(&mut send_half, &cfg, idx, rings, term, &send_done);
         let (received, recv_normal) = recv_hdl.join().unwrap_or((0, false));
         total += sent;
         logln!("[gw] 会话收发统计：发 {sent} / 收 {received}");
         if normal && recv_normal {
-            term.gw_rep_done.store(true, Ordering::Release);
+            term.gw_rep_done[idx].store(true, Ordering::Release);
             return total;
         }
         // 异常断开：退避后重连（分区同步补发为 M5 缺口，见函数头注释）
@@ -321,6 +322,7 @@ pub fn gw_loop_sse(
 fn gw_sse_send_loop(
     session: &mut SseGwSession,
     cfg: &SseSessionCfg,
+    idx: usize,
     rings: &PipelineRings,
     term: &Termination,
     send_done: &AtomicBool,
@@ -332,7 +334,7 @@ fn gw_sse_send_loop(
     let mut batch = [PipeEvent::default(); 32];
     loop {
         let mut did_work = false;
-        let got = rings.to_gw.pop_slice(&mut batch);
+        let got = rings.to_gw[idx].pop_slice(&mut batch);
         for ev in &mut batch[..got] {
             ev.t_gw_in = hft_infra::tsc::now_ticks();
             let r = match ev.req {
@@ -352,7 +354,7 @@ fn gw_sse_send_loop(
             let _ = session.send_heartbeat();
             last_heartbeat = Instant::now();
         }
-        if term.to_gw_done.load(Ordering::Acquire) && rings.to_gw.is_empty() {
+        if term.to_gw_done[idx].load(Ordering::Acquire) && rings.to_gw[idx].is_empty() {
             send_done.store(true, Ordering::Release);
             return (n, true);
         }
@@ -362,19 +364,20 @@ fn gw_sse_send_loop(
     }
 }
 
-/// SSE 接收循环：交易所回报 → 归一化 → rep（专职收帧；20ms 超时仅为停机检查粒度）。
+/// SSE 接收循环：交易所回报 → 归一化 → rep[idx]（专职收帧；20ms 超时仅为停机检查粒度）。
 /// 返回 `(回报数, 是否正常终结)`（send_done 且 rep 排空 = 正常；IO 失败 = 异常）。
 #[allow(clippy::needless_pass_by_ref_mut)]
 fn gw_sse_recv_loop(
     session: &mut SseGwSession,
     cfg: &SseSessionCfg,
+    idx: usize,
     rings: &PipelineRings,
     send_done: &AtomicBool,
 ) -> (u64, bool) {
     let mut n = 0u64;
     loop {
         let mut did_work = false;
-        if rings.rep.free_space() > 0 {
+        if rings.rep[idx].free_space() > 0 {
             match session.recv_normalized(Duration::from_millis(20), 0) {
                 Ok(Some(frame)) => {
                     if let Some(payload) = normalize_sse(&frame, cfg) {
@@ -384,7 +387,7 @@ fn gw_sse_recv_loop(
                             rep: payload,
                             ..PipeEvent::default()
                         };
-                        while !rings.rep.push(ev) {
+                        while !rings.rep[idx].push(ev) {
                             std::hint::spin_loop();
                         }
                         n += 1;
@@ -399,7 +402,7 @@ fn gw_sse_recv_loop(
             }
         }
         // 发送侧完成且回报排空 → 本会话回报阶段完成（在途帧窗口与 v1 语义一致）
-        if send_done.load(Ordering::Acquire) && rings.rep.is_empty() {
+        if send_done.load(Ordering::Acquire) && rings.rep[idx].is_empty() {
             return (n, true);
         }
         if !did_work {
@@ -413,18 +416,19 @@ pub fn gw_loop_szse(
     addr: &str,
     cfg: SzseSessionCfg,
     rings: &Arc<PipelineRings>,
+    idx: usize,
     term: &'static Termination,
 ) -> u64 {
     let mut total = 0u64;
     let mut backoff = Duration::from_secs(1);
     loop {
         if SHUTDOWN.load(Ordering::Relaxed) {
-            term.gw_rep_done.store(true, Ordering::Release);
+            term.gw_rep_done[idx].store(true, Ordering::Release);
             return total;
         }
         let session = loop {
             if SHUTDOWN.load(Ordering::Relaxed) {
-                term.gw_rep_done.store(true, Ordering::Release);
+                term.gw_rep_done[idx].store(true, Ordering::Release);
                 return total;
             }
             match SzseGwSession::connect(addr, cfg.clone()) {
@@ -455,16 +459,16 @@ pub fn gw_loop_szse(
                 let send_done = Arc::clone(&send_done);
                 let cfg = cfg.clone();
                 let rings = Arc::clone(rings);
-                move || gw_szse_recv_loop(&mut recv_half, &cfg, &rings, &send_done)
+                move || gw_szse_recv_loop(&mut recv_half, &cfg, idx, &rings, &send_done)
             })
             .expect("gw-szse-recv 线程创建失败");
 
-        let (sent, normal) = gw_szse_send_loop(&mut send_half, &cfg, rings, term, &send_done);
+        let (sent, normal) = gw_szse_send_loop(&mut send_half, &cfg, idx, rings, term, &send_done);
         let (received, recv_normal) = recv_hdl.join().unwrap_or((0, false));
         total += sent;
         logln!("[gw-szse] 会话收发统计：发 {sent} / 收 {received}");
         if normal && recv_normal {
-            term.gw_rep_done.store(true, Ordering::Release);
+            term.gw_rep_done[idx].store(true, Ordering::Release);
             return total;
         }
         logln!("[gw-szse] 连接异常断开，{}ms 后重连", backoff.as_millis());
@@ -479,6 +483,7 @@ pub fn gw_loop_szse(
 fn gw_szse_send_loop(
     session: &mut SzseGwSession,
     cfg: &SzseSessionCfg,
+    idx: usize,
     rings: &PipelineRings,
     term: &Termination,
     send_done: &AtomicBool,
@@ -489,7 +494,7 @@ fn gw_szse_send_loop(
     let mut batch = [PipeEvent::default(); 32];
     loop {
         let mut did_work = false;
-        let got = rings.to_gw.pop_slice(&mut batch);
+        let got = rings.to_gw[idx].pop_slice(&mut batch);
         for ev in &mut batch[..got] {
             ev.t_gw_in = hft_infra::tsc::now_ticks();
             let r = match ev.req {
@@ -509,7 +514,7 @@ fn gw_szse_send_loop(
             let _ = session.send_heartbeat();
             last_heartbeat = Instant::now();
         }
-        if term.to_gw_done.load(Ordering::Acquire) && rings.to_gw.is_empty() {
+        if term.to_gw_done[idx].load(Ordering::Acquire) && rings.to_gw[idx].is_empty() {
             send_done.store(true, Ordering::Release);
             return (n, true);
         }
@@ -524,13 +529,14 @@ fn gw_szse_send_loop(
 fn gw_szse_recv_loop(
     session: &mut SzseGwSession,
     cfg: &SzseSessionCfg,
+    idx: usize,
     rings: &PipelineRings,
     send_done: &AtomicBool,
 ) -> (u64, bool) {
     let mut n = 0u64;
     loop {
         let mut did_work = false;
-        if rings.rep.free_space() > 0 {
+        if rings.rep[idx].free_space() > 0 {
             match session.recv_normalized(Duration::from_millis(20)) {
                 Ok(Some(frame)) => {
                     if let Some(payload) = normalize_szse(&frame, cfg) {
@@ -540,7 +546,7 @@ fn gw_szse_recv_loop(
                             rep: payload,
                             ..PipeEvent::default()
                         };
-                        while !rings.rep.push(ev) {
+                        while !rings.rep[idx].push(ev) {
                             std::hint::spin_loop();
                         }
                         n += 1;
@@ -554,7 +560,7 @@ fn gw_szse_recv_loop(
                 }
             }
         }
-        if send_done.load(Ordering::Acquire) && rings.rep.is_empty() {
+        if send_done.load(Ordering::Acquire) && rings.rep[idx].is_empty() {
             return (n, true);
         }
         if !did_work {
@@ -615,8 +621,8 @@ pub struct CoreDeps {
     pub arx: std::sync::mpsc::Receiver<AdminReq>,
     /// 策略风控统计（热线程写、冷侧 SeqLock 读）
     pub risk_live: Arc<SeqLock<RiskStageStats>>,
-    /// 本进程市场（快照 market 字段；v1 单市场/进程）
-    pub market: fcp_proto::types::Market,
+    /// 本进程接入的市场（资金查询快照按市场各出一行；来自配置网关节）
+    pub markets: Vec<fcp_proto::types::Market>,
 }
 
 /// Core 真循环（M4）：req→申报主流程 / rep→回报推进 / eg→Egress。
@@ -635,7 +641,7 @@ pub fn core_loop_real(
         qrx,
         arx,
         risk_live,
-        market,
+        markets,
     } = deps;
     let (producer_done, to_gw_done, gw_rep_done) =
         (&term.producer_done, &term.to_gw_done, &term.gw_rep_done);
@@ -658,7 +664,7 @@ pub fn core_loop_real(
         // ⓪ 查询请求（M4e 冷路径）：限额处理，快照自 Core 独占的 OrderManager
         for _ in 0..QUERIES_PER_ITER {
             match qrx.try_recv() {
-                Ok(req) => answer_query(om, *market, req),
+                Ok(req) => answer_query(om, markets, req),
                 Err(_) => break,
             }
         }
@@ -697,11 +703,27 @@ pub fn core_loop_real(
         }
 
         // ① 申报向：req → 申报主流程 → to_gw + eg(受理确认)
-        let want = rings.to_gw.free_space().min(req_batch.len());
+        let want = rings
+            .to_gw
+            .iter()
+            .map(|r| r.free_space())
+            .min()
+            .unwrap_or(0)
+            .min(req_batch.len());
         if want > 0 {
             let n = rings.req.pop_slice(&mut req_batch[..want]);
             for ev in &mut req_batch[..n] {
                 stats.orders_in += 1;
+                let oidx = match &ev.req {
+                    ReqPayload::Nos(m) => counter_core::market_index(m.market.raw()),
+                    ReqPayload::Cancel(m) => counter_core::market_index(m.market.raw()),
+                    ReqPayload::Noop => 0,
+                };
+                if oidx == 0 {
+                    stats.orders_in_sse += 1;
+                } else {
+                    stats.orders_in_szse += 1;
+                }
                 did_work = true;
                 if wal_failed {
                     // WAL 已失效：只为完成终结协议排空输入，不再改变订单状态、回 SDK
@@ -710,22 +732,29 @@ pub fn core_loop_real(
                 }
                 match ev.req {
                     ReqPayload::Nos(m) => {
+                        let midx = counter_core::market_index(m.market.raw());
                         let fixed_px = sse_mapping::dec_to_fixed(m.price, -4);
                         match om.submit_order(&m) {
                             counter_core::SubmitOutcome::Accept => {
                                 wal.append(&WalRecord::OrderSubmitted {
+                                    market: m.market.raw(),
                                     cl_ord_id: m.cl_ord_id.get(),
                                     security_id: m.security_id.get(),
                                     side: m.side.raw(),
                                     price: fixed_px,
                                     qty: m.order_qty,
                                 });
-                                // 转发交易所（check-then-pop 保证 push 成功）
-                                let _ = rings.to_gw.push(*ev);
+                                // 按市场路由转发交易所（check-then-pop 保证 push 成功）
+                                let _ = rings.to_gw[midx].push(*ev);
                                 // 受理确认先回 SDK（不等交易所）
                                 let confirm = accept_confirm(&m);
                                 push_egress(rings, RepPayload::Confirm(confirm));
                                 stats.forwarded += 1;
+                                if midx == 0 {
+                                    stats.forwarded_sse += 1;
+                                } else {
+                                    stats.forwarded_szse += 1;
+                                }
                             }
                             counter_core::SubmitOutcome::DuplicateInFlight => {}
                             counter_core::SubmitOutcome::DuplicateFinal(c) => {
@@ -733,6 +762,7 @@ pub fn core_loop_real(
                             }
                             counter_core::SubmitOutcome::LocalReject(c) => {
                                 wal.append(&WalRecord::OrderFinal {
+                                    market: m.market.raw(),
                                     cl_ord_id: m.cl_ord_id.get(),
                                     kind: 8,
                                     leaves: 0,
@@ -743,7 +773,8 @@ pub fn core_loop_real(
                     }
                     ReqPayload::Cancel(m) => match om.request_cancel(&m) {
                         counter_core::CancelOutcome::Forward => {
-                            let _ = rings.to_gw.push(*ev);
+                            let _ =
+                                rings.to_gw[counter_core::market_index(m.market.raw())].push(*ev);
                             stats.forwarded += 1;
                         }
                         counter_core::CancelOutcome::Reject(cr) => {
@@ -755,75 +786,92 @@ pub fn core_loop_real(
             }
         }
 
-        // ② 回报向：rep → 状态机/记账/WAL → eg
+        // ② 回报向：rep[市场]（依次排空）→ 状态机/记账/WAL → eg；市场由环身份携带
         let want = rings.eg.free_space().min(rep_batch.len());
         if want > 0 {
-            let n = rings.rep.pop_slice(&mut rep_batch[..want]);
-            for ev in &mut rep_batch[..n] {
-                ev.t_core_rep = hft_infra::tsc::now_ticks();
-                stats.reports_in += 1;
-                did_work = true;
-                match ev.rep {
-                    RepPayload::Confirm(c) => {
-                        let exec_raw = c.exec_type.raw();
-                        // 受理(0)：状态推进即可，受理确认已在申报时先回，不重复下发
-                        if let Some(out) = om.on_exchange_confirm(
-                            c.cl_ord_id.get(),
-                            exec_raw,
-                            c.leaves_qty,
-                            c.ord_rej_reason.unwrap_or(0) as u32,
-                            c.transact_time.0,
-                        ) {
-                            if exec_raw != 0 {
-                                if exec_raw == 4 || exec_raw == 8 {
-                                    wal.append(&WalRecord::OrderFinal {
-                                        cl_ord_id: c.cl_ord_id.get(),
-                                        kind: exec_raw,
-                                        leaves: c.leaves_qty,
-                                    });
+            for (idx, rep_ring) in rings.rep.iter().enumerate() {
+                let market_raw = if idx == 0 {
+                    fcp_proto::types::Market::Sse.raw()
+                } else {
+                    fcp_proto::types::Market::Szse.raw()
+                };
+                let n = rep_ring.pop_slice(&mut rep_batch[..want]);
+                for ev in &mut rep_batch[..n] {
+                    ev.t_core_rep = hft_infra::tsc::now_ticks();
+                    stats.reports_in += 1;
+                    did_work = true;
+                    match ev.rep {
+                        RepPayload::Confirm(c) => {
+                            let exec_raw = c.exec_type.raw();
+                            // 受理(0)：状态推进即可，受理确认已在申报时先回，不重复下发
+                            if let Some(out) = om.on_exchange_confirm(
+                                market_raw,
+                                c.cl_ord_id.get(),
+                                exec_raw,
+                                c.leaves_qty,
+                                c.ord_rej_reason.unwrap_or(0) as u32,
+                                c.transact_time.0,
+                            ) {
+                                if exec_raw != 0 {
+                                    if exec_raw == 4 || exec_raw == 8 {
+                                        wal.append(&WalRecord::OrderFinal {
+                                            market: market_raw,
+                                            cl_ord_id: c.cl_ord_id.get(),
+                                            kind: exec_raw,
+                                            leaves: c.leaves_qty,
+                                        });
+                                    }
+                                    push_egress(rings, RepPayload::Confirm(out));
                                 }
-                                push_egress(rings, RepPayload::Confirm(out));
                             }
                         }
-                    }
-                    RepPayload::Trade(t) => {
-                        if let Some(out) = om.on_exchange_trade(
-                            t.cl_ord_id.get(),
-                            t.last_qty,
-                            sse_mapping::dec_to_fixed(t.last_px, -4),
-                            t.transact_time.0,
-                        ) {
-                            wal.append(&WalRecord::Trade {
-                                cl_ord_id: out.cl_ord_id.get(),
-                                exec_id: out.exec_id.get(),
-                                qty: out.last_qty,
-                                px: sse_mapping::dec_to_fixed(out.last_px, -4),
-                                ts: out.transact_time.0,
-                            });
-                            push_egress(rings, RepPayload::Trade(out));
+                        RepPayload::Trade(t) => {
+                            if let Some(out) = om.on_exchange_trade(
+                                market_raw,
+                                t.cl_ord_id.get(),
+                                t.last_qty,
+                                sse_mapping::dec_to_fixed(t.last_px, -4),
+                                t.transact_time.0,
+                            ) {
+                                wal.append(&WalRecord::Trade {
+                                    market: market_raw,
+                                    cl_ord_id: out.cl_ord_id.get(),
+                                    exec_id: out.exec_id.get(),
+                                    qty: out.last_qty,
+                                    px: sse_mapping::dec_to_fixed(out.last_px, -4),
+                                    ts: out.transact_time.0,
+                                });
+                                push_egress(rings, RepPayload::Trade(out));
+                            }
                         }
-                    }
-                    RepPayload::CancelReject(cr) => {
-                        if let Some(out) =
-                            om.on_cancel_rejected(cr.orig_cl_ord_id.get(), cr.cxl_rej_reason)
-                        {
-                            push_egress(rings, RepPayload::CancelReject(out));
+                        RepPayload::CancelReject(cr) => {
+                            if let Some(out) = om.on_cancel_rejected(
+                                market_raw,
+                                cr.orig_cl_ord_id.get(),
+                                cr.cxl_rej_reason,
+                            ) {
+                                push_egress(rings, RepPayload::CancelReject(out));
+                            }
                         }
+                        RepPayload::Noop => {}
                     }
-                    RepPayload::Noop => {}
                 }
             }
         }
 
-        // ③ 上游停止且申报输入排空 → 承诺 gw
-        if !to_gw_done.load(Ordering::Acquire)
+        // ③ 上游停止且申报输入排空 → 承诺两市场 gw
+        if to_gw_done.iter().all(|f| !f.load(Ordering::Acquire))
             && producer_done.load(Ordering::Acquire)
             && rings.req.is_empty()
         {
-            to_gw_done.store(true, Ordering::Release);
+            for f in to_gw_done.iter() {
+                f.store(true, Ordering::Release);
+            }
         }
-        // ④ 终局：gw 回报完成且回报输入排空
-        if gw_rep_done.load(Ordering::Acquire) && rings.rep.is_empty() {
+        // ④ 终局：两市场 gw 回报完成且回报输入排空
+        if gw_rep_done.iter().all(|f| f.load(Ordering::Acquire))
+            && rings.rep.iter().all(|r| r.is_empty())
+        {
             live.store(stats);
             risk_live.store(om.strategy_stats());
             return stats;
@@ -841,19 +889,24 @@ pub fn core_loop_real(
 }
 
 /// 应答查询：从 Core 独占的 OrderManager 现场快照（冷路径）。
-fn answer_query(om: &mut OrderManager, market: fcp_proto::types::Market, req: QueryReq) {
+/// 资金查询按接入市场各出一行（单账本跨市场，数字一致）。
+fn answer_query(om: &mut OrderManager, markets: &[fcp_proto::types::Market], req: QueryReq) {
     use fcp_proto::types::{OrdStatus, Side};
     match req {
         QueryReq::Account { account_id, resp } => {
             let c = om.ledger().cash();
-            let _ = resp.send(vec![AccountSnapshot {
-                account_id: if account_id == 0 { 1 } else { account_id },
-                market,
-                available: flexbin::Decimal::new(c.available, -4),
-                frozen: flexbin::Decimal::new(c.frozen, -4),
-                total_equity: flexbin::Decimal::new(c.total(), -4),
-                currency: "CNY".to_string(),
-            }]);
+            let rows: Vec<AccountSnapshot> = markets
+                .iter()
+                .map(|m| AccountSnapshot {
+                    account_id: if account_id == 0 { 1 } else { account_id },
+                    market: *m,
+                    available: flexbin::Decimal::new(c.available, -4),
+                    frozen: flexbin::Decimal::new(c.frozen, -4),
+                    total_equity: flexbin::Decimal::new(c.total(), -4),
+                    currency: "CNY".to_string(),
+                })
+                .collect();
+            let _ = resp.send(rows);
         }
         QueryReq::Position {
             account_id,
@@ -878,7 +931,7 @@ fn answer_query(om: &mut OrderManager, market: fcp_proto::types::Market, req: Qu
                     .map(|(sec, p)| PositionSnapshot {
                         account_id: 1,
                         security_id: sec,
-                        market,
+                        market: security_market(sec),
                         total_qty: p.total_qty,
                         leaves_qty: p.available_qty(),
                         frozen_qty: p.frozen_qty,
@@ -922,7 +975,7 @@ fn answer_query(om: &mut OrderManager, market: fcp_proto::types::Market, req: Qu
                         && (exec_id == 0 || t.exec_id == exec_id)
                 })
                 .filter_map(|t| {
-                    let o = om.find_order(t.cl_ord_id)?;
+                    let o = om.find_order(t.market, t.cl_ord_id)?;
                     Some(TradeSnapshot {
                         cl_ord_id: t.cl_ord_id,
                         exec_id: t.exec_id,
@@ -938,6 +991,15 @@ fn answer_query(om: &mut OrderManager, market: fcp_proto::types::Market, req: Qu
             snaps.sort_by_key(|t| t.exec_id);
             let _ = resp.send(snaps);
         }
+    }
+}
+
+/// 按证券代码推导市场：沪 60xxxx，其余归深（沪深编码空间实务不重叠）。
+fn security_market(security_id: u32) -> fcp_proto::types::Market {
+    if (600000..700000).contains(&security_id) {
+        fcp_proto::types::Market::Sse
+    } else {
+        fcp_proto::types::Market::Szse
     }
 }
 

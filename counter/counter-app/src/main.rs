@@ -27,7 +27,7 @@ macro_rules! logln {
     }};
 }
 
-use config::{BindingConf, Config, FlatConf, RiskConf};
+use config::{BindingConf, Config, FlatConf, GwConf, RiskConf};
 use counter_core::recovery;
 use counter_core::{LiveStats, OrderManager, PipeEvent, PipelineRings, Termination};
 use counter_ingress::{AccountEntry, IngressCfg, IngressServer};
@@ -135,11 +135,14 @@ fn main() {
     // 就绪行写 stdout（供编排方/测试抓取端口）；忽略写失败
     let _ = writeln!(std::io::stdout(), "counter-app M4 启动：ingress {addr}");
     let _ = std::io::stdout().flush();
+    let mk_list = cfg
+        .gws
+        .iter()
+        .map(|g| format!("{}:{}", g.exchange, g.addr))
+        .collect::<Vec<_>>()
+        .join(" + ");
     logln!(
-        "counter-app M4：gw {}:{}（交易日 {}），WAL {}（{}），资金 {}，证券 {} 只",
-        cfg.gw_exchange,
-        cfg.gw_addr,
-        cfg.gw_trade_date,
+        "counter-app M4：gw {mk_list}，WAL {}（{}），资金 {}，证券 {} 只",
         cfg.wal_path,
         if fresh { "新建" } else { "已恢复" },
         cfg.initial_cash as f64 / 1e4,
@@ -149,8 +152,14 @@ fn main() {
     let cap = 1usize << cfg.ring_pow2.clamp(4, 16);
     let rings = Arc::new(PipelineRings {
         req: SpscRing::<PipeEvent>::with_capacity_pow2(cap),
-        to_gw: SpscRing::<PipeEvent>::with_capacity_pow2(cap),
-        rep: SpscRing::<PipeEvent>::with_capacity_pow2(cap),
+        to_gw: [
+            SpscRing::<PipeEvent>::with_capacity_pow2(cap),
+            SpscRing::<PipeEvent>::with_capacity_pow2(cap),
+        ],
+        rep: [
+            SpscRing::<PipeEvent>::with_capacity_pow2(cap),
+            SpscRing::<PipeEvent>::with_capacity_pow2(cap),
+        ],
         eg: SpscRing::<PipeEvent>::with_capacity_pow2(cap),
     });
     let live = Arc::new(SeqLock::new(LiveStats::default()));
@@ -178,35 +187,47 @@ fn main() {
         }
     });
 
-    let gw_hdl = match cfg.gw_exchange.as_str() {
-        "szse" => spawn_named("gw-szse", cfg.pin_gw, {
-            let rings = Arc::clone(&rings);
-            let session_cfg = counter_gw_szse::SessionCfg {
-                account_id: cfg.gw_account.clone(),
-                submitting_pbuid: cfg.gw_biz_pbu.clone(),
-                heart_btint: cfg.gw_heart_bt_int as i32,
-                ..counter_gw_szse::SessionCfg::default()
-            };
-            let addr = cfg.gw_addr.clone();
-            move || gw_loop_szse(&addr, session_cfg, &rings, &TERMINATION)
-        }),
-        _ => spawn_named("gw-sse", cfg.pin_gw, {
-            let rings = Arc::clone(&rings);
-            let session_cfg = counter_gw_sse::SessionCfg {
-                account: cfg.gw_account.clone(),
-                biz_pbu: cfg.gw_biz_pbu.clone(),
-                heart_bt_int: cfg.gw_heart_bt_int,
-                ..counter_gw_sse::SessionCfg::default()
-            };
-            let td = if cfg.gw_trade_date != 0 {
-                cfg.gw_trade_date
-            } else {
-                today_trade_date()
-            };
-            let addr = cfg.gw_addr.clone();
-            move || gw_loop_sse(&addr, session_cfg, td, &rings, &TERMINATION)
-        }),
-    };
+    // 每个配置的网关节一根 gw 线程（idx = market_index：sse→0，szse→1）
+    let mut gw_hdls = Vec::new();
+    for gwc in &cfg.gws {
+        let pin = match gwc.exchange.as_str() {
+            "szse" => cfg.pin_gw_szse.or(cfg.pin_gw),
+            _ => cfg.pin_gw_sse.or(cfg.pin_gw),
+        };
+        match gwc.exchange.as_str() {
+            "szse" => {
+                let session_cfg = counter_gw_szse::SessionCfg {
+                    account_id: gwc.account.clone(),
+                    submitting_pbuid: gwc.biz_pbu.clone(),
+                    heart_btint: gwc.heart_bt_int as i32,
+                    ..counter_gw_szse::SessionCfg::default()
+                };
+                let addr = gwc.addr.clone();
+                let rings = Arc::clone(&rings);
+                gw_hdls.push(spawn_named("gw-szse", pin, move || {
+                    gw_loop_szse(&addr, session_cfg, &rings, 1, &TERMINATION)
+                }));
+            }
+            _ => {
+                let session_cfg = counter_gw_sse::SessionCfg {
+                    account: gwc.account.clone(),
+                    biz_pbu: gwc.biz_pbu.clone(),
+                    heart_bt_int: gwc.heart_bt_int,
+                    ..counter_gw_sse::SessionCfg::default()
+                };
+                let td = if gwc.trade_date != 0 {
+                    gwc.trade_date
+                } else {
+                    today_trade_date()
+                };
+                let addr = gwc.addr.clone();
+                let rings = Arc::clone(&rings);
+                gw_hdls.push(spawn_named("gw-sse", pin, move || {
+                    gw_loop_sse(&addr, session_cfg, td, &rings, 0, &TERMINATION)
+                }));
+            }
+        }
+    }
 
     let core_hdl = spawn_named("core", cfg.pin_core, {
         let (rings, live, risk_live) = (
@@ -214,17 +235,24 @@ fn main() {
             Arc::clone(&live),
             Arc::clone(&risk_live),
         );
+        let markets = cfg
+            .gws
+            .iter()
+            .map(|g: &GwConf| {
+                if g.exchange == "szse" {
+                    fcp_proto::types::Market::Szse
+                } else {
+                    fcp_proto::types::Market::Sse
+                }
+            })
+            .collect();
         let mut deps = CoreDeps {
             om,
             wal,
             qrx,
             arx,
             risk_live,
-            market: if cfg.gw_exchange == "szse" {
-                fcp_proto::types::Market::Szse
-            } else {
-                fcp_proto::types::Market::Sse
-            },
+            markets,
         };
         move || {
             let stats = core_loop_real(&mut deps, &rings, &live, &TERMINATION);
@@ -293,7 +321,10 @@ fn main() {
     logln!("停机中……");
     pipeline::SHUTDOWN.store(true, Ordering::Release);
     let stats = core_hdl.join().expect("core 线程崩溃");
-    let gw_n = gw_hdl.join().expect("gw 线程崩溃");
+    let mut gw_n = 0u64;
+    for h in gw_hdls {
+        gw_n += h.join().expect("gw 线程崩溃");
+    }
     egress_done.store(true, Ordering::Release);
     let eg_n = eg_hdl.join().expect("egress 线程崩溃");
     let ing_n = ingest_hdl.join().unwrap_or(0);
@@ -462,6 +493,19 @@ fn load_config() -> Config {
         args.get(*i).cloned()
     };
     let mut cfg = Config::default();
+    // 第零遍：多市场配置校验（旧键不做兼容，直接 fail-fast）
+    let check_conf = |c: &config::FlatConf| {
+        if c.get("gw.exchange").is_some() {
+            logln!("配置错误：旧版 [gw] 单市场配置已移除，请改用 [gw.sse] / [gw.szse] 嵌套节，进程退出");
+            std::process::exit(1);
+        }
+        for m in ["sse", "szse"] {
+            if c.has_prefix(&format!("gw.{m}")) && c.get(&format!("gw.{m}.addr")).is_none() {
+                logln!("配置错误：[gw.{m}] 节缺少 addr，进程退出");
+                std::process::exit(1);
+            }
+        }
+    };
     // 第一遍：--config（可多个，后者生效）
     let mut i = 1;
     while i < args.len() {
@@ -472,7 +516,10 @@ fn load_config() -> Config {
             });
             match std::fs::read_to_string(&path) {
                 Ok(text) => match FlatConf::parse(&text) {
-                    Ok(c) => cfg = Config::from_conf(&c),
+                    Ok(c) => {
+                        check_conf(&c);
+                        cfg = Config::from_conf(&c);
+                    }
                     Err(e) => {
                         logln!(
                             "配置解析错误 {path}（第 {} 行）：{}，进程退出（fail-fast）",
@@ -517,6 +564,10 @@ fn load_config() -> Config {
             }
         }
         i += 1;
+    }
+    if cfg.gws.is_empty() {
+        logln!("配置错误：未配置任何市场网关（[gw.sse] / [gw.szse] 至少一个），进程退出");
+        std::process::exit(1);
     }
     cfg
 }

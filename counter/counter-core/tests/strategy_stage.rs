@@ -186,9 +186,9 @@ fn lifecycle_hooks_occupy_trade_release() {
     );
 
     // 部分成交 400：在途折减
-    assert!(om.on_exchange_trade(1, 400, PX, 1_000_000_000).is_some());
+    assert!(om.on_exchange_trade(1, 1, 400, PX, 1_000_000_000).is_some());
     // 撤单确认：释放剩余 600
-    assert!(om.on_exchange_confirm(1, 4, 0, 0, 2).is_some());
+    assert!(om.on_exchange_confirm(1, 1, 4, 0, 0, 2).is_some());
     let ev = events.lock().unwrap().clone();
     assert_eq!(ev.len(), 3, "{ev:?}");
     assert_eq!(ev[1], format!("trade:600519:400@{PX}"));
@@ -229,8 +229,8 @@ fn wal_replay_rehydrates_strategy_state() {
     let (_, _, live_events) = fake.shared();
     om.with_strategy(Box::new(fake));
     om.submit_order(&order(1, 1000));
-    om.on_exchange_trade(1, 400, PX, 1);
-    om.on_exchange_confirm(1, 4, 0, 0, 2);
+    om.on_exchange_trade(1, 1, 400, PX, 1);
+    om.on_exchange_confirm(1, 1, 4, 0, 0, 2);
     let expected = live_events.lock().unwrap().clone();
     assert_eq!(expected.len(), 3);
 
@@ -242,6 +242,7 @@ fn wal_replay_rehydrates_strategy_state() {
         },
         counter_wal::WalRecord::OrderSubmitted {
             cl_ord_id: 1,
+            market: 1,
             security_id: 600519,
             side: 1,
             price: PX,
@@ -249,6 +250,7 @@ fn wal_replay_rehydrates_strategy_state() {
         },
         counter_wal::WalRecord::Trade {
             cl_ord_id: 1,
+            market: 1,
             exec_id: 1,
             qty: 400,
             px: PX,
@@ -256,6 +258,7 @@ fn wal_replay_rehydrates_strategy_state() {
         },
         counter_wal::WalRecord::OrderFinal {
             cl_ord_id: 1,
+            market: 1,
             kind: 4,
             leaves: 600,
         },
@@ -274,5 +277,8 @@ fn wal_replay_rehydrates_strategy_state() {
         expected,
         "WAL 重放应回灌等价的策略事件序列"
     );
-    assert_eq!(rebuilt.find_order(1).unwrap().state, OrderState::Cancelled);
+    assert_eq!(
+        rebuilt.find_order(1, 1).unwrap().state,
+        OrderState::Cancelled
+    );
 }

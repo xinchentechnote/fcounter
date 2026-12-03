@@ -91,11 +91,12 @@ impl IngressHandler for Bridge {
             SubmitOutcome::Accept => {
                 // 模拟交易所：受理 + 全量成交（即时回显，便于测试闭环）
                 if let Some(c) =
-                    om.on_exchange_confirm(order.cl_ord_id.get(), 0, order.order_qty, 0, 1)
+                    om.on_exchange_confirm(1, order.cl_ord_id.get(), 0, order.order_qty, 0, 1)
                 {
                     let _ = self.ingress.broadcast(Report::Confirm(c));
                 }
-                if let Some(t) = om.on_exchange_trade(order.cl_ord_id.get(), order.order_qty, PX, 2)
+                if let Some(t) =
+                    om.on_exchange_trade(1, order.cl_ord_id.get(), order.order_qty, PX, 2)
                 {
                     let _ = self.ingress.broadcast(Report::Trade(t));
                 }
@@ -226,9 +227,9 @@ fn query_full_loop() {
             time_in_force: None,
         };
         assert!(matches!(m.submit_order(&o), SubmitOutcome::Accept));
-        m.on_exchange_confirm(77, 0, 1000, 0, 1).unwrap();
-        m.on_exchange_trade(77, 1000, PX, 2).unwrap();
-        assert_eq!(m.find_order(77).unwrap().state, OrderState::Filled);
+        m.on_exchange_confirm(1, 77, 0, 1000, 0, 1).unwrap();
+        m.on_exchange_trade(1, 77, 1000, PX, 2).unwrap();
+        assert_eq!(m.find_order(1, 77).unwrap().state, OrderState::Filled);
     }
 
     // 2. Ingress（桥接业务+查询）

@@ -108,7 +108,7 @@ fn risk_enforce_blocks_over_limit_order() {
         format!(
             "[app]\nduration_ms = 20000\nprint_interval_ms = 1000\n\n\
              [ingress]\nbind = 127.0.0.1:0\nbindings = 1:1:A123456789\n\n\
-             [gw]\naddr = {}\naccount = 10002\n\n\
+             [gw.sse]\naddr = {}\naccount = 10002\n\n\
              [core]\ninitial_cash = 1000000000000\nsecurities = 600519:100:100:9999999999:1:0\n\n\
              [wal]\npath = {}/risk.wal\n\n\
              [risk]\nmode = enforce\npackage = {}\nbudget_us = 500\nfail_closed = true\n",

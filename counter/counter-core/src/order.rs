@@ -111,6 +111,8 @@ impl OrderRecord {
 pub struct TradeRecord {
     /// 订单号
     pub cl_ord_id: u64,
+    /// 市场（0=本地 1=沪 2=深）
+    pub market: u8,
     /// 柜台成交编号
     pub exec_id: u64,
     /// 成交量
@@ -148,7 +150,8 @@ pub struct OrderManager {
     securities: Vec<Option<SecurityStatic>>,
     ledger: Ledger,
     bucket: TokenBucket,
-    orders: HashMap<u64, OrderRecord>,
+    /// 订单表：键 = (市场, ClOrdID)——跨市场不依赖 ClOrdID 全局唯一的隐含约定
+    orders: HashMap<(u8, u64), OrderRecord>,
     trades: Vec<TradeRecord>,
     next_exec: u64,
     /// 策略风控阶段（内嵌引擎适配器；None = 不启用，行为与历史版本一致）
@@ -225,6 +228,7 @@ impl OrderManager {
     /// 策略阶段同步记在途占用（崩溃恢复回灌）。
     pub fn replay_submitted(
         &mut self,
+        market: u8,
         cl_ord_id: u64,
         security_id: u32,
         side: u8,
@@ -240,17 +244,19 @@ impl OrderManager {
         if fr.is_err() {
             return; // 重放不应失败；失败说明 WAL 不完整（崩溃窗口），跳过
         }
-        self.orders.entry(cl_ord_id).or_insert(OrderRecord {
-            cl_ord_id,
-            security_id,
-            market: 0,
-            side,
-            price,
-            qty,
-            cum_qty: 0,
-            state: OrderState::New,
-            local_reject: false,
-        });
+        self.orders
+            .entry((market, cl_ord_id))
+            .or_insert(OrderRecord {
+                cl_ord_id,
+                security_id,
+                market,
+                side,
+                price,
+                qty,
+                cum_qty: 0,
+                state: OrderState::New,
+                local_reject: false,
+            });
         if let Some(s) = self.strategy.as_mut() {
             s.on_order_accepted(&OccupyEvent {
                 account_id: 0,
@@ -263,8 +269,16 @@ impl OrderManager {
     }
 
     /// 重放成交：结算 + 缓存 + ExecID 推进。策略阶段同步回灌成交窗口与在途折减。
-    pub fn replay_trade(&mut self, cl_ord_id: u64, exec_id: u64, qty: i64, px: i64, ts: i64) {
-        let Some(rec) = self.orders.get(&cl_ord_id) else {
+    pub fn replay_trade(
+        &mut self,
+        market: u8,
+        cl_ord_id: u64,
+        exec_id: u64,
+        qty: i64,
+        px: i64,
+        ts: i64,
+    ) {
+        let Some(rec) = self.orders.get(&(market, cl_ord_id)) else {
             return;
         };
         let (security_id, price, is_buy) = (rec.security_id, rec.price, rec.side == 1);
@@ -276,7 +290,7 @@ impl OrderManager {
         if r.is_err() {
             return;
         }
-        let rec = self.orders.get_mut(&cl_ord_id).unwrap();
+        let rec = self.orders.get_mut(&(market, cl_ord_id)).unwrap();
         rec.cum_qty += qty;
         rec.state = if rec.cum_qty >= rec.qty {
             OrderState::Filled
@@ -285,6 +299,7 @@ impl OrderManager {
         };
         self.trades.push(TradeRecord {
             cl_ord_id,
+            market,
             exec_id,
             last_qty: qty,
             last_px: px,
@@ -305,8 +320,8 @@ impl OrderManager {
     }
 
     /// 重放终态：释放剩余冻结 + 状态收敛。策略阶段同步释放在途占用。
-    pub fn replay_final(&mut self, cl_ord_id: u64, kind: u8, leaves: i64) {
-        let Some(rec) = self.orders.get(&cl_ord_id) else {
+    pub fn replay_final(&mut self, market: u8, cl_ord_id: u64, kind: u8, leaves: i64) {
+        let Some(rec) = self.orders.get(&(market, cl_ord_id)) else {
             return;
         };
         let (security_id, price, is_buy) = (rec.security_id, rec.price, rec.side == 1);
@@ -320,7 +335,7 @@ impl OrderManager {
                 return;
             }
         }
-        let rec = self.orders.get_mut(&cl_ord_id).unwrap();
+        let rec = self.orders.get_mut(&(market, cl_ord_id)).unwrap();
         rec.state = if kind == 4 {
             OrderState::Cancelled
         } else {
@@ -337,9 +352,9 @@ impl OrderManager {
         }
     }
 
-    /// 订单查找。
-    pub fn find_order(&self, cl_ord_id: u64) -> Option<&OrderRecord> {
-        self.orders.get(&cl_ord_id)
+    /// 订单查找（按（市场, ClOrdID）键）。
+    pub fn find_order(&self, market: u8, cl_ord_id: u64) -> Option<&OrderRecord> {
+        self.orders.get(&(market, cl_ord_id))
     }
 
     /// 全部订单迭代（查询引擎）。
@@ -366,8 +381,9 @@ impl OrderManager {
 
     /// 申报主流程。
     pub fn submit_order(&mut self, m: &NewOrderSingle) -> SubmitOutcome {
-        // ① ClOrdID 去重（幂等：重发同单不二次申报）
-        if let Some(rec) = self.orders.get(&m.cl_ord_id.get()) {
+        // ① ClOrdID 去重（幂等：重发同单不二次申报；键含市场）
+        let okey = (m.market.raw(), m.cl_ord_id.get());
+        if let Some(rec) = self.orders.get(&okey) {
             if rec.state.is_final() {
                 // 回放缓存终态回报
                 let c = self.make_confirm(rec, None, 0);
@@ -431,7 +447,7 @@ impl OrderManager {
 
         // ⑦ 登记 + 路由（Pass 后置占用：策略阶段的在途簿在此登记）
         self.orders.insert(
-            m.cl_ord_id.get(),
+            okey,
             OrderRecord {
                 cl_ord_id: m.cl_ord_id.get(),
                 security_id: m.security_id.get(),
@@ -460,18 +476,19 @@ impl OrderManager {
     /// 返回需要下发 SDK 的确认（None = 未知订单/状态机不允许）。
     pub fn on_exchange_confirm(
         &mut self,
+        market: u8,
         cl_ord_id: u64,
         exec_type_raw: u8,
         _leaves_qty: i64,
         rej_reason: u32,
         ts: i64,
     ) -> Option<OrderConfirm> {
-        let snapshot = *self.orders.get(&cl_ord_id)?;
+        let snapshot = *self.orders.get(&(market, cl_ord_id))?;
         let is_buy = snapshot.side == 1;
         if snapshot.state.is_final() {
             return None;
         }
-        let rec = self.orders.get_mut(&cl_ord_id).unwrap();
+        let rec = self.orders.get_mut(&(market, cl_ord_id)).unwrap();
         match exec_type_raw {
             0 => {
                 // 受理：New → Accepted（终态忽略重复受理）
@@ -499,7 +516,7 @@ impl OrderManager {
         }
         let (rel_security, rel_price, rel_is_buy, rel_qty) = match exec_type_raw {
             4 | 8 => {
-                let rec = self.orders.get(&cl_ord_id).unwrap();
+                let rec = self.orders.get(&(market, cl_ord_id)).unwrap();
                 (rec.security_id, rec.price, rec.side == 1, rec.leaves_qty())
             }
             _ => (0, 0, false, 0),
@@ -513,7 +530,7 @@ impl OrderManager {
                 is_buy: rel_is_buy,
             });
         }
-        let rec = self.orders.get(&cl_ord_id).unwrap();
+        let rec = self.orders.get(&(market, cl_ord_id)).unwrap();
         let mut c = self.make_confirm(
             rec,
             if exec_type_raw == 4 {
@@ -532,12 +549,13 @@ impl OrderManager {
     /// 交易所成交回报。返回下发给 SDK 的 Trade。
     pub fn on_exchange_trade(
         &mut self,
+        market: u8,
         cl_ord_id: u64,
         last_qty: i64,
         last_px: i64,
         ts: i64,
     ) -> Option<Trade> {
-        let snapshot = *self.orders.get(&cl_ord_id)?;
+        let snapshot = *self.orders.get(&(market, cl_ord_id))?;
         if snapshot.state.is_final() {
             return None;
         }
@@ -556,7 +574,7 @@ impl OrderManager {
         }
 
         // 状态推进
-        let rec = self.orders.get_mut(&cl_ord_id).unwrap();
+        let rec = self.orders.get_mut(&(market, cl_ord_id)).unwrap();
         rec.cum_qty += last_qty;
         rec.state = if rec.cum_qty >= rec.qty {
             OrderState::Filled
@@ -569,13 +587,14 @@ impl OrderManager {
         let exec_id = self.next_exec_id();
         self.trades.push(TradeRecord {
             cl_ord_id,
+            market,
             exec_id,
             last_qty,
             last_px,
             ts,
         });
         let (security_id, market_raw, side_raw, cum_qty, leaves) = {
-            let rec = self.orders.get(&cl_ord_id).unwrap();
+            let rec = self.orders.get(&(market, cl_ord_id)).unwrap();
             (
                 rec.security_id,
                 rec.market,
@@ -617,7 +636,7 @@ impl OrderManager {
         if let Some(s) = self.strategy.as_mut() {
             s.on_cancel();
         }
-        let rec = match self.orders.get(&m.orig_cl_ord_id.get()) {
+        let rec = match self.orders.get(&(m.market.raw(), m.orig_cl_ord_id.get())) {
             Some(r) => r,
             None => {
                 let c = CancelReject {
@@ -651,16 +670,24 @@ impl OrderManager {
             OrderState::PartiallyFilled => OrderState::PartiallyFilled,
             _ => OrderState::Accepted,
         };
-        let rec = self.orders.get_mut(&m.orig_cl_ord_id.get()).unwrap();
+        let rec = self
+            .orders
+            .get_mut(&(m.market.raw(), m.orig_cl_ord_id.get()))
+            .unwrap();
         rec.state = OrderState::CancelPending;
         let _ = prev; // 撤单拒绝回退逻辑在 on_cancel_reject 中按 leaves 推导
         CancelOutcome::Forward
     }
 
     /// 撤单被交易所拒绝：CancelPending 回退为 Accepted（按成交量推导）。
-    pub fn on_cancel_rejected(&mut self, orig_cl_ord_id: u64, reason: u16) -> Option<CancelReject> {
+    pub fn on_cancel_rejected(
+        &mut self,
+        market: u8,
+        orig_cl_ord_id: u64,
+        reason: u16,
+    ) -> Option<CancelReject> {
         {
-            let rec = self.orders.get_mut(&orig_cl_ord_id)?;
+            let rec = self.orders.get_mut(&(market, orig_cl_ord_id))?;
             if rec.state != OrderState::CancelPending {
                 return None;
             }
@@ -670,7 +697,7 @@ impl OrderManager {
                 OrderState::Accepted
             };
         }
-        let rec = self.orders.get(&orig_cl_ord_id)?;
+        let rec = self.orders.get(&(market, orig_cl_ord_id))?;
         Some(CancelReject {
             seq_num: 0,
             transact_time: Timestamp(0),
@@ -753,7 +780,7 @@ impl OrderManager {
             market: m.market,
             side: m.side,
         };
-        self.orders.insert(m.cl_ord_id.get(), rec);
+        self.orders.insert((m.market.raw(), m.cl_ord_id.get()), rec);
         SubmitOutcome::LocalReject(Box::new(c))
     }
 }

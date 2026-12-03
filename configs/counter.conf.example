@@ -18,13 +18,20 @@ bind = 127.0.0.1:9100
 # 账户绑定表：id:market:code[,...]（1=沪 2=深）
 bindings = 1:1:A123456789
 
-[gw]
-exchange = sse
+# 市场网关：嵌套节，出现即启用对应市场；两节齐备 = 单进程双市场（账本统一）
+[gw.sse]
 addr = 127.0.0.1:9010
 # trade_date = 20261030
 account = 10002
 biz_pbu = 00001
 heart_bt_int = 30
+
+# 启用深市：取消注释
+# [gw.szse]
+# addr = 127.0.0.1:9011
+# account = 10002
+# biz_pbu = 00001
+# heart_bt_int = 30
 
 [core]
 initial_cash = 1000000000000

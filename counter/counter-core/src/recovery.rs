@@ -41,24 +41,27 @@ pub fn apply(om: &mut OrderManager, r: &WalRecord) {
         WalRecord::Deposit { amount } => om.ledger_mut().deposit(*amount),
         WalRecord::DayRoll => om.day_roll(),
         WalRecord::OrderSubmitted {
+            market,
             cl_ord_id,
             security_id,
             side,
             price,
             qty,
-        } => om.replay_submitted(*cl_ord_id, *security_id, *side, *price, *qty),
+        } => om.replay_submitted(*market, *cl_ord_id, *security_id, *side, *price, *qty),
         WalRecord::Trade {
+            market,
             cl_ord_id,
             exec_id,
             qty,
             px,
             ts,
-        } => om.replay_trade(*cl_ord_id, *exec_id, *qty, *px, *ts),
+        } => om.replay_trade(*market, *cl_ord_id, *exec_id, *qty, *px, *ts),
         WalRecord::OrderFinal {
+            market,
             cl_ord_id,
             kind,
             leaves,
-        } => om.replay_final(*cl_ord_id, *kind, *leaves),
+        } => om.replay_final(*market, *cl_ord_id, *kind, *leaves),
     }
 }
 

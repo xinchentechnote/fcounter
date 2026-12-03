@@ -27,6 +27,9 @@ use std::time::Duration;
 pub const HEADER_LEN: usize = 5;
 /// CRC 尾长。
 pub const CRC_LEN: usize = 4;
+/// 文件头 magic（8B）：写入于文件起始；读取不匹配即拒——记录布局变更后旧文件
+/// 按新布局解析时帧长与 CRC 仍可能通过，静默错读比崩溃更糟。非兼容层。
+pub const MAGIC: [u8; 8] = *b"FCWAL1.0";
 
 /// WAL 记录（业务事实，重放可重建全部状态）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +43,8 @@ pub enum WalRecord {
     OrderSubmitted {
         /// 订单号
         cl_ord_id: u64,
+        /// 市场（0=无 1=沪 2=深；订单表键含市场）
+        market: u8,
         /// 证券
         security_id: u32,
         /// 方向 1=买 2=卖
@@ -53,6 +58,8 @@ pub enum WalRecord {
     Trade {
         /// 订单号
         cl_ord_id: u64,
+        /// 市场
+        market: u8,
         /// 柜台成交编号
         exec_id: u64,
         /// 成交量
@@ -66,6 +73,8 @@ pub enum WalRecord {
     OrderFinal {
         /// 订单号
         cl_ord_id: u64,
+        /// 市场
+        market: u8,
         /// 终态类型（4/8）
         kind: u8,
         /// 释放的剩余数量
@@ -84,6 +93,7 @@ fn encode_record(r: &WalRecord, out: &mut Vec<u8>) {
         }
         WalRecord::OrderSubmitted {
             cl_ord_id,
+            market,
             security_id,
             side,
             price,
@@ -91,6 +101,7 @@ fn encode_record(r: &WalRecord, out: &mut Vec<u8>) {
         } => {
             out.push(1);
             out.extend_from_slice(&cl_ord_id.to_le_bytes());
+            out.push(*market);
             out.extend_from_slice(&security_id.to_le_bytes());
             out.push(*side);
             out.extend_from_slice(&price.to_le_bytes());
@@ -98,6 +109,7 @@ fn encode_record(r: &WalRecord, out: &mut Vec<u8>) {
         }
         WalRecord::Trade {
             cl_ord_id,
+            market,
             exec_id,
             qty,
             px,
@@ -105,6 +117,7 @@ fn encode_record(r: &WalRecord, out: &mut Vec<u8>) {
         } => {
             out.push(2);
             out.extend_from_slice(&cl_ord_id.to_le_bytes());
+            out.push(*market);
             out.extend_from_slice(&exec_id.to_le_bytes());
             out.extend_from_slice(&qty.to_le_bytes());
             out.extend_from_slice(&px.to_le_bytes());
@@ -112,11 +125,13 @@ fn encode_record(r: &WalRecord, out: &mut Vec<u8>) {
         }
         WalRecord::OrderFinal {
             cl_ord_id,
+            market,
             kind,
             leaves,
         } => {
             out.push(3);
             out.extend_from_slice(&cl_ord_id.to_le_bytes());
+            out.push(*market);
             out.push(*kind);
             out.extend_from_slice(&leaves.to_le_bytes());
         }
@@ -126,7 +141,7 @@ fn encode_record(r: &WalRecord, out: &mut Vec<u8>) {
     }
 }
 
-/// 解码记录（`type + payload`；非法 type 返回 None）。
+/// 解码记录（`type + payload`；非法 type 或长度返回 None）。
 fn decode_record(t: u8, body: &[u8]) -> Option<WalRecord> {
     match t {
         4 => Some(WalRecord::DayRoll),
@@ -134,37 +149,40 @@ fn decode_record(t: u8, body: &[u8]) -> Option<WalRecord> {
             amount: i64::from_le_bytes(body.try_into().ok()?),
         }),
         1 => {
-            if body.len() != 29 {
+            if body.len() != 30 {
                 return None;
             }
             Some(WalRecord::OrderSubmitted {
                 cl_ord_id: u64::from_le_bytes(body[0..8].try_into().ok()?),
-                security_id: u32::from_le_bytes(body[8..12].try_into().ok()?),
-                side: body[12],
-                price: i64::from_le_bytes(body[13..21].try_into().ok()?),
-                qty: i64::from_le_bytes(body[21..29].try_into().ok()?),
+                market: body[8],
+                security_id: u32::from_le_bytes(body[9..13].try_into().ok()?),
+                side: body[13],
+                price: i64::from_le_bytes(body[14..22].try_into().ok()?),
+                qty: i64::from_le_bytes(body[22..30].try_into().ok()?),
             })
         }
         2 => {
-            if body.len() != 40 {
+            if body.len() != 41 {
                 return None;
             }
             Some(WalRecord::Trade {
                 cl_ord_id: u64::from_le_bytes(body[0..8].try_into().ok()?),
-                exec_id: u64::from_le_bytes(body[8..16].try_into().ok()?),
-                qty: i64::from_le_bytes(body[16..24].try_into().ok()?),
-                px: i64::from_le_bytes(body[24..32].try_into().ok()?),
-                ts: i64::from_le_bytes(body[32..40].try_into().ok()?),
+                market: body[8],
+                exec_id: u64::from_le_bytes(body[9..17].try_into().ok()?),
+                qty: i64::from_le_bytes(body[17..25].try_into().ok()?),
+                px: i64::from_le_bytes(body[25..33].try_into().ok()?),
+                ts: i64::from_le_bytes(body[33..41].try_into().ok()?),
             })
         }
         3 => {
-            if body.len() != 17 {
+            if body.len() != 18 {
                 return None;
             }
             Some(WalRecord::OrderFinal {
                 cl_ord_id: u64::from_le_bytes(body[0..8].try_into().ok()?),
-                kind: body[8],
-                leaves: i64::from_le_bytes(body[9..17].try_into().ok()?),
+                market: body[8],
+                kind: body[9],
+                leaves: i64::from_le_bytes(body[10..18].try_into().ok()?),
             })
         }
         _ => None,
@@ -266,9 +284,17 @@ impl WalWriter {
     }
 
     /// 打开/创建 WAL 文件并启动刷盘线程（`flush_interval_ms` 组提交间隔）。
+    ///
+    /// 新建（空）文件写入文件头 magic；已存在的文件校验 magic，不匹配即拒绝——
+    /// 防止记录布局变更后旧文件被静默错读。
     pub fn open(path: impl AsRef<Path>, flush_interval_ms: u64) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .read(true)
+            .open(&path)?;
+        ensure_magic(&mut file)?;
         let queue = Arc::new((Mutex::new(Vec::new()), AtomicBool::new(false)));
         let error = Arc::new(Mutex::new(None));
         let handle = Self::spawn_flusher(
@@ -325,13 +351,15 @@ impl WalWriter {
         self.stop_flusher();
         self.check_health()?;
         self.flush_now()?;
-        // 刷盘线程已退出，rename 后重开文件继续
+        // 刷盘线程已退出，rename 后重开文件继续（新文件写入 magic）
         let archived = self.path.with_extension(archive_suffix);
         std::fs::rename(&self.path, &archived)?;
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .append(true)
+            .read(true)
             .open(&self.path)?;
+        ensure_magic(&mut file)?;
         let flusher_file = file.try_clone()?;
         self.file = Mutex::new(file);
         // 重启刷盘线程（重置 stop 标志）
@@ -370,6 +398,42 @@ impl Drop for WalWriter {
     }
 }
 
+/// 确保文件起始为 magic：空文件写入；已存在文件校验，不匹配即拒绝（fail-fast）。
+fn ensure_magic(file: &mut File) -> std::io::Result<()> {
+    let len = file.metadata()?.len();
+    if len == 0 {
+        use std::io::Seek;
+        file.seek(std::io::SeekFrom::Start(0))?;
+        file.write_all(&MAGIC)?;
+        return file.sync_data();
+    }
+    let mut head = [0u8; MAGIC.len()];
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.read_exact(&mut head)?;
+    if head != MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAL 文件头不匹配（旧版格式或损坏）：升级后旧 WAL 不可读，请删除或先以旧版日切归档",
+        ));
+    }
+    Ok(())
+}
+
+/// 剥离并校验缓冲起始的 magic；空缓冲原样返回，不匹配即拒绝。
+fn strip_magic(buf: &[u8]) -> std::io::Result<&[u8]> {
+    if buf.is_empty() {
+        return Ok(buf);
+    }
+    if buf.len() < MAGIC.len() || buf[..MAGIC.len()] != MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAL 文件头不匹配（旧版格式或损坏）：升级后旧 WAL 不可读，请删除或先以旧版日切归档",
+        ));
+    }
+    Ok(&buf[MAGIC.len()..])
+}
+
 /// 顺序读取整个 WAL 文件，重放记录。
 ///
 /// **截断恢复**：最后一条不完整或校验失败时静默丢弃（返回之前的有效记录）。
@@ -377,7 +441,7 @@ pub fn read_all(path: impl AsRef<Path>) -> std::io::Result<Vec<WalRecord>> {
     let mut file = File::open(path)?;
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
-    Ok(decode_prefix(&buf).0)
+    Ok(decode_prefix(strip_magic(&buf)?).0)
 }
 
 /// 恢复启动用读取：返回有效记录，并把损坏/不完整尾部截断到最后一个有效帧边界。
@@ -390,17 +454,18 @@ pub fn read_all_and_repair(path: impl AsRef<Path>) -> std::io::Result<(Vec<WalRe
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
-    let original_len = buf.len();
-    let (records, valid_len) = decode_prefix(&buf);
-    if original_len > 0 && valid_len == 0 {
+    let body = strip_magic(&buf)?;
+    let offset = buf.len() - body.len(); // magic 长度（0 或 8）
+    let (records, valid_len) = decode_prefix(body);
+    if buf.len() > offset && valid_len == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "WAL 非空但首帧无效，拒绝按首次启动恢复",
         ));
     }
-    let truncated = original_len.saturating_sub(valid_len) as u64;
+    let truncated = (body.len() - valid_len) as u64;
     if truncated > 0 {
-        file.set_len(valid_len as u64)?;
+        file.set_len((offset + valid_len) as u64)?;
         file.sync_data()?;
     }
     Ok((records, truncated))
@@ -411,7 +476,7 @@ pub fn read_all_buffered(path: impl AsRef<Path>) -> std::io::Result<Vec<WalRecor
     let mut file = BufReader::new(File::open(path)?);
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
-    Ok(decode_prefix(&buf).0)
+    Ok(decode_prefix(strip_magic(&buf)?).0)
 }
 
 fn decode_prefix(buf: &[u8]) -> (Vec<WalRecord>, usize) {
@@ -436,6 +501,7 @@ mod tests {
     fn rec_submit(cl: u64) -> WalRecord {
         WalRecord::OrderSubmitted {
             cl_ord_id: cl,
+            market: 1,
             security_id: 600519,
             side: 1,
             price: 17_000_000,
@@ -450,6 +516,7 @@ mod tests {
             rec_submit(1),
             WalRecord::Trade {
                 cl_ord_id: 1,
+                market: 1,
                 exec_id: 1,
                 qty: 100,
                 px: 17_000_000,
@@ -457,6 +524,7 @@ mod tests {
             },
             WalRecord::OrderFinal {
                 cl_ord_id: 2,
+                market: 2,
                 kind: 8,
                 leaves: 300,
             },
@@ -536,6 +604,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let mut first = Vec::new();
+        first.extend_from_slice(&MAGIC);
         encode_frame(&rec_submit(1), &mut first);
         let valid_len = first.len();
         encode_frame(&rec_submit(2), &mut first);
@@ -554,6 +623,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// 非 magic 开头的文件（旧版格式/损坏）一律 InvalidData 拒绝，且内容不被改动。
     #[test]
     fn recovery_rejects_nonempty_wal_without_valid_prefix() {
         let dir = std::env::temp_dir().join("wal-test-invalid-prefix");
@@ -563,6 +633,44 @@ mod tests {
         let error = read_all_and_repair(&path).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(std::fs::read(&path).unwrap(), b"not-a-wal");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 新建文件写入 magic；重开校验通过。
+    #[test]
+    fn magic_written_on_create() {
+        let dir = std::env::temp_dir().join("wal-test-magic");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wal.bin");
+        let _ = std::fs::remove_file(&path);
+
+        let mut w = WalWriter::open(&path, 1).unwrap();
+        w.append(&rec_submit(1));
+        w.stop().unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        assert!(raw.len() > MAGIC.len());
+        assert_eq!(&raw[..MAGIC.len()], &MAGIC);
+        assert_eq!(read_all(&path).unwrap(), vec![rec_submit(1)]);
+        // 重开：magic 校验通过
+        let mut w2 = WalWriter::open(&path, 1).unwrap();
+        w2.append(&rec_submit(2));
+        w2.stop().unwrap();
+        assert_eq!(read_all(&path).unwrap(), vec![rec_submit(1), rec_submit(2)]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 布局变更后旧文件按新布局解析仍可能帧 CRC 通过——magic 拦截这种静默错读。
+    #[test]
+    fn legacy_wal_rejected_by_magic() {
+        let dir = std::env::temp_dir().join("wal-test-legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wal.bin");
+        // 旧布局帧（无 magic 起始）+ 伪装文件头
+        let mut raw = b"OLDFMT!".to_vec();
+        encode_frame(&rec_submit(1), &mut raw);
+        std::fs::write(&path, &raw).unwrap();
+        let error = read_all(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         let _ = std::fs::remove_file(&path);
     }
 

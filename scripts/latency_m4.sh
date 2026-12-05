@@ -89,8 +89,7 @@ print_interval_ms = 100000
 bind = $APP_BIND
 bindings = 1:1:A123456789
 
-[gw]
-exchange = $EXCHANGE
+[gw.$EXCHANGE]
 addr = $SIM_SSE
 account = $COUNTER_UID
 

@@ -34,16 +34,18 @@ SDK connections
   → bounded MPSC
   → ingest
   → req SPSC
-  → core
-  → to_gw SPSC
-  → one configured GW（SSE 或 SZSE，收发拆分）
-  → rep SPSC
-  → core
+  → core（按订单 market 路由）
+  → to_gw[0] SPSC → gw-sse（收发拆分）→ rep[0] SPSC ↘
+  → to_gw[1] SPSC → gw-szse（收发拆分）→ rep[1] SPSC ↗
+  → core（每轮依次排空两市场回报环）
   → eg SPSC
   → egress
   → bounded per-connection queue
   → ingress-wr ×N（写）
 ```
+
+市场形态：`[gw.sse]` / `[gw.szse]` 出现即启用对应市场（单节=单市场进程，两节=双市场
+同时在线）；账本跨市场统一，跨市场回报到达顺序不保证。
 
 WAL 另有 `wal-flush` 后台线程。查询请求由连接线程通过消息发给 Core，Core 每轮限额处理并
 回传快照；当前没有独立的 async 查询/对账线程池。
@@ -68,9 +70,7 @@ WAL 另有 `wal-flush` 后台线程。查询请求由连接线程通过消息发
   完成”标记；该回调不代表历史回报已全部应用，恢复完成门禁仍需补协议/编排。
 * 配置可下发多条账户绑定，但 Core/Ledger 当前是单账户模型，查询也没有真正按账户隔离；
   多账户/PBU 部署应继续采用多实例，不能把 bindings 列表理解为多账户账本。
-* 市场形态：`[gw.sse]` / `[gw.szse]` 嵌套节出现即启用对应市场，两节齐备 = **单进程
-  双市场同时在线**（两根网关线程 + core 按市场路由，资金账本跨市场统一；回报跨市场
-  到达顺序不保证）。单节即单市场部署，故障域隔离保留。方案演进史见
+* 双市场形态（两根网关线程 + core 按市场路由、账本跨市场统一）的演进方案与实施记录见
   [fjournal/design/counter-multi-market.md](https://github.com/xinchentechnote/fjournal/blob/main/design/counter-multi-market.md)。
 * stdout 的 `M4 启动` 行只表示 ingress 已绑定，早于 GW 登录/恢复校正；它不是生产级就绪
   门禁。停机时会排空主数据管线，但 ingress accept/连接线程未统一 join。

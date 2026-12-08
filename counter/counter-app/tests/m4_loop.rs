@@ -16,6 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// 拒绝确认记录：(ClOrdID, OrdRejReason)
+type RejectLog = Vec<(u64, Option<u16>)>;
+
+#[derive(Clone)]
 struct Spi {
     connected: Arc<AtomicBool>,
     confirms: Arc<AtomicU32>,
@@ -27,6 +31,8 @@ struct Spi {
     trade_rsps: Arc<Mutex<Vec<fbsdk_rt::QueryTradeRspOwned>>>,
     /// 成交回报的市场序列（双市场测试：断言沪深回报均达）
     trade_markets: Arc<Mutex<Vec<Market>>>,
+    /// 本地 / 交易所拒绝确认
+    rejects: Arc<Mutex<RejectLog>>,
 }
 
 type SharedSpi = (
@@ -39,6 +45,7 @@ type SharedSpi = (
     Arc<Mutex<Vec<fbsdk_rt::QueryOrderRspOwned>>>,
     Arc<Mutex<Vec<fbsdk_rt::QueryTradeRspOwned>>>,
     Arc<Mutex<Vec<Market>>>,
+    Arc<Mutex<RejectLog>>,
 );
 
 impl Spi {
@@ -53,6 +60,7 @@ impl Spi {
             Arc::clone(&self.orders),
             Arc::clone(&self.trade_rsps),
             Arc::clone(&self.trade_markets),
+            Arc::clone(&self.rejects),
         )
     }
 }
@@ -65,6 +73,12 @@ impl TraderSpi for Spi {
     fn on_order_confirm(&mut self, c: &fcp_proto::business::order_confirm::OrderConfirm) {
         *self.last_confirm.lock().unwrap() =
             Some(format!("{:?} status={:?}", c.exec_type, c.ord_status));
+        if c.exec_type.raw() == 8 {
+            self.rejects
+                .lock()
+                .unwrap()
+                .push((c.cl_ord_id.get(), c.ord_rej_reason));
+        }
         self.confirms.fetch_add(1, Ordering::SeqCst);
     }
     fn on_trade(&mut self, t: &fcp_proto::business::trade::Trade) {
@@ -147,8 +161,9 @@ fn m4_app_real_pipeline_loop() {
         orders: Arc::new(Mutex::new(Vec::new())),
         trade_rsps: Arc::new(Mutex::new(Vec::new())),
         trade_markets: Arc::new(Mutex::new(Vec::new())),
+        rejects: Arc::new(Mutex::new(Vec::new())),
     });
-    let (c, cf, tr, lc, ac, ps, od, trs, tms) = spi.shared();
+    let (c, cf, tr, lc, ac, ps, od, trs, tms, rj) = spi.shared();
     let mut api = FbTraderApi::create();
     api.register_spi(Spi {
         connected: c,
@@ -160,6 +175,7 @@ fn m4_app_real_pipeline_loop() {
         orders: od,
         trade_rsps: trs,
         trade_markets: tms,
+        rejects: rj,
     });
     api.init(&ingress_addr).expect("SDK init");
 
@@ -380,8 +396,9 @@ fn m4_app_dual_market_loop() {
         orders: Arc::new(Mutex::new(Vec::new())),
         trade_rsps: Arc::new(Mutex::new(Vec::new())),
         trade_markets: Arc::new(Mutex::new(Vec::new())),
+        rejects: Arc::new(Mutex::new(Vec::new())),
     });
-    let (c, cf, tr, lc, ac, ps, od, trs, tms) = spi.shared();
+    let (c, cf, tr, lc, ac, ps, od, trs, tms, rj) = spi.shared();
     let mut api = FbTraderApi::create();
     api.register_spi(Spi {
         connected: c,
@@ -393,6 +410,7 @@ fn m4_app_dual_market_loop() {
         orders: od,
         trade_rsps: trs,
         trade_markets: tms,
+        rejects: rj,
     });
     api.init(&ingress_addr).expect("SDK init");
     let dl = std::time::Instant::now() + Duration::from_secs(3);
@@ -522,5 +540,206 @@ fn m4_app_dual_market_loop() {
     let _ = child.wait();
     sse_mock.stop();
     szse_mock.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：SIGTERM 必须让进程优雅停机——单市场与双市场配置都要。
+///
+/// 双市场改造后 core 的终局条件曾等待两个下标的排空旗；单市场配置下另一个下标没有
+/// 网关线程，旗永远不会置位，进程收到 SIGTERM 后挂死。e2e 编排的「TERM → 超时 KILL」
+/// 把这个问题掩盖了，所以这里直接断言"走到了运行总结"。
+#[cfg(unix)]
+#[test]
+fn sigterm_graceful_shutdown_single_and_dual_market() {
+    let cases: [(&str, &str); 2] = [
+        ("single", "[gw.sse]\naddr = 127.0.0.1:1\naccount = 10002\n"),
+        (
+            "dual",
+            "[gw.sse]\naddr = 127.0.0.1:1\naccount = 10002\n\n\
+             [gw.szse]\naddr = 127.0.0.1:1\naccount = 10002\n",
+        ),
+    ];
+    for (tag, gw_conf) in cases {
+        let dir = std::env::temp_dir().join(format!("m4term-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf_path = dir.join("m4.conf");
+        std::fs::write(
+            &conf_path,
+            format!(
+                "[app]\nduration_ms = 0\n\n[ingress]\nbind = 127.0.0.1:0\nbindings = 1:1:A123456789\n\n\
+                 {gw_conf}\n[wal]\npath = {}/m4.wal\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_counter-app"))
+            .args(["--config", conf_path.to_str().unwrap()])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::fs::File::create(dir.join("app-stderr.log")).unwrap())
+            .spawn()
+            .expect("counter-app 启动");
+        let stdout = child.stdout.take().unwrap();
+        let mut ready = false;
+        for line in std::io::BufReader::new(stdout).lines() {
+            if line.unwrap().starts_with("counter-app M4 启动") {
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "[{tag}] 未读到就绪行");
+
+        // 安全性：只向本测试拉起、仍由 child 持有的子进程发送 SIGTERM
+        let rc = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        assert_eq!(rc, 0, "[{tag}] SIGTERM 发送失败");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(st) = child.try_wait().expect("wait") {
+                break st;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "[{tag}] SIGTERM 后 10s 仍未退出：停机挂死"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "[{tag}] 退出码非零：{status}");
+        let stderr = std::fs::read_to_string(dir.join("app-stderr.log")).unwrap();
+        assert!(
+            stderr.contains("M4 运行总结"),
+            "[{tag}] 未走到运行总结，不是优雅停机：\n{stderr}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// 市场门控（进程级）：只配置沪市网关的柜台收到深市申报，必须本地拒绝（0x0013）且
+/// 不得转发——否则申报会被压入没有消费者的环：SDK 已收到受理、资金已冻结，订单却
+/// 永不到达交易所；堆满后 check-then-pop 余量归零，申报入口整体卡死。
+#[test]
+fn m4_single_market_rejects_order_for_unconfigured_market() {
+    let mock = spawn_sse_mock(SseScript {
+        nos: (0..5)
+            .map(|_| NosAction::Fill {
+                px: 17_005_500,
+                trade_date: 20_261_008,
+            })
+            .collect(),
+        ..Default::default()
+    })
+    .expect("mock 启动");
+
+    let dir = std::env::temp_dir().join(format!("m4gate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let conf_path = dir.join("m4.conf");
+    std::fs::write(
+        &conf_path,
+        format!(
+            "[app]\nduration_ms = 20000\nprint_interval_ms = 1000\n\n\
+             [ingress]\nbind = 127.0.0.1:0\nbindings = 1:1:A123456789\n\n\
+             [gw.sse]\naddr = {}\naccount = 10002\n\n\
+             [core]\ninitial_cash = 1000000000000\nsecurities = 600519:100:100:9999999999:1:0\n\n\
+             [wal]\npath = {}/m4gate.wal\n",
+            mock.addr(),
+            dir.display()
+        ),
+    )
+    .unwrap();
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_counter-app"))
+        .args(["--config", conf_path.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::fs::File::create(dir.join("app-stderr.log")).unwrap())
+        .spawn()
+        .expect("counter-app 启动");
+    let stdout = child.stdout.take().unwrap();
+    let mut ingress_addr = String::new();
+    for line in std::io::BufReader::new(stdout).lines() {
+        let line = line.unwrap();
+        if let Some(rest) = line.strip_prefix("counter-app M4 启动：ingress ") {
+            ingress_addr = rest.split('，').next().unwrap_or("").to_string();
+            break;
+        }
+    }
+    assert!(!ingress_addr.is_empty(), "未读到 ingress 地址");
+
+    let spi = Arc::new(Spi {
+        connected: Arc::new(AtomicBool::new(false)),
+        confirms: Arc::new(AtomicU32::new(0)),
+        trades: Arc::new(AtomicU32::new(0)),
+        last_confirm: Arc::new(Mutex::new(None)),
+        accounts: Arc::new(Mutex::new(Vec::new())),
+        positions: Arc::new(Mutex::new(Vec::new())),
+        orders: Arc::new(Mutex::new(Vec::new())),
+        trade_rsps: Arc::new(Mutex::new(Vec::new())),
+        trade_markets: Arc::new(Mutex::new(Vec::new())),
+        rejects: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut api = FbTraderApi::create();
+    api.register_spi(Spi::clone(&*spi));
+    api.init(&ingress_addr).expect("SDK init");
+    let dl = std::time::Instant::now() + Duration::from_secs(3);
+    while !spi.connected.load(Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < dl, "SDK 连接超时");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let order = |cl_ord_id: u64, market: Market| NewOrderSingle {
+        seq_num: cl_ord_id,
+        cl_ord_id: ClOrdID::new(cl_ord_id),
+        order_qty: 100,
+        price: flexbin::Decimal::new(170_055, -2),
+        security_id: SecurityID::new(600_519),
+        account_id: AccountID::new(1),
+        market,
+        side: Side::Buy,
+        ord_type: OrdType::Limit,
+        time_in_force: None,
+    };
+
+    // 深市申报 → 必须收到本地拒绝 0x0013
+    api.req_order_insert(order(500_000_901, Market::Szse))
+        .expect("下单");
+    let dl = std::time::Instant::now() + Duration::from_secs(5);
+    while spi.rejects.lock().unwrap().is_empty() {
+        assert!(
+            std::time::Instant::now() < dl,
+            "未收到深市申报的本地拒绝：confirms={} trades={}",
+            spi.confirms.load(Ordering::SeqCst),
+            spi.trades.load(Ordering::SeqCst)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        *spi.rejects.lock().unwrap(),
+        vec![(500_000_901, Some(0x0013))],
+        "深市申报应以 0x0013（市场未启用）本地拒绝"
+    );
+
+    // 申报入口未被卡死：沪市申报照常受理成交
+    api.req_order_insert(order(500_000_902, Market::Sse))
+        .expect("下单");
+    let dl = std::time::Instant::now() + Duration::from_secs(8);
+    while spi.trades.load(Ordering::SeqCst) < 1 {
+        assert!(
+            std::time::Instant::now() < dl,
+            "沪市成交超时：trades={}",
+            spi.trades.load(Ordering::SeqCst)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // 留出窗口：若深市申报被误转发，mock 会撮合它并产生一笔深市成交
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        *spi.trade_markets.lock().unwrap(),
+        vec![Market::Sse],
+        "深市申报不得被转发到任何交易所"
+    );
+
+    api.join();
+    let _ = child.kill();
+    let _ = child.wait();
+    mock.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }

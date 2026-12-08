@@ -342,3 +342,36 @@ fn dual_market_same_cl_ord_id_coexist_and_shared_cash() {
     assert_eq!(cash.available, 20_000_000_000 - 100 * PX);
     assert_eq!(cash.frozen, 0);
 }
+
+/// 市场门控：未启用网关的市场，申报 fail-closed 本地拒绝（0x0013），账本零改动；
+/// 两个市场用同一个 ClOrdID 互不干扰，已启用市场不受影响。
+#[test]
+fn market_gate_rejects_order_for_disabled_market() {
+    let mut om = manager();
+    om.with_markets([true, false]);
+    let cash_before = *om.ledger().cash();
+
+    let out = om.submit_order(&order_market(42, 100, Market::Szse));
+    assert!(
+        matches!(out, SubmitOutcome::LocalReject(ref c) if c.ord_rej_reason == Some(0x0013)),
+        "未启用市场的申报应以 0x0013 本地拒绝"
+    );
+    assert_eq!(*om.ledger().cash(), cash_before, "拒绝路径账本零改动");
+    let rec = om.find_order(2, 42).unwrap();
+    assert_eq!(rec.state, OrderState::Rejected);
+    assert!(rec.local_reject);
+
+    // 重发同一笔：门控先于去重，仍然拒绝；同一键只保留一条记录
+    assert!(matches!(
+        om.submit_order(&order_market(42, 100, Market::Szse)),
+        SubmitOutcome::LocalReject(ref c) if c.ord_rej_reason == Some(0x0013)
+    ));
+    assert_eq!(om.orders().count(), 1, "同一键只保留一条记录");
+
+    // 同一 ClOrdID 的沪市申报照常受理——门控只看市场
+    assert!(matches!(
+        om.submit_order(&order_market(42, 100, Market::Sse)),
+        SubmitOutcome::Accept
+    ));
+    assert_eq!(om.find_order(1, 42).unwrap().state, OrderState::New);
+}

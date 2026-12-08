@@ -645,6 +645,11 @@ pub fn core_loop_real(
     } = deps;
     let (producer_done, to_gw_done, gw_rep_done) =
         (&term.producer_done, &term.to_gw_done, &term.gw_rep_done);
+    // 终局只等已配置市场的网关：未配置的下标没有网关线程，其排空旗永远不会被置位
+    let active = [
+        markets.contains(&fcp_proto::types::Market::Sse),
+        markets.contains(&fcp_proto::types::Market::Szse),
+    ];
     let mut stats = LiveStats::default();
     let mut req_batch = [PipeEvent::default(); 32];
     let mut rep_batch = [PipeEvent::default(); 32];
@@ -868,8 +873,11 @@ pub fn core_loop_real(
                 f.store(true, Ordering::Release);
             }
         }
-        // ④ 终局：两市场 gw 回报完成且回报输入排空
-        if gw_rep_done.iter().all(|f| f.load(Ordering::Acquire))
+        // ④ 终局：已配置市场的 gw 均回报完成且回报输入排空
+        if gw_rep_done
+            .iter()
+            .zip(active)
+            .all(|(f, on)| !on || f.load(Ordering::Acquire))
             && rings.rep.iter().all(|r| r.is_empty())
         {
             live.store(stats);

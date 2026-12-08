@@ -156,6 +156,8 @@ pub struct OrderManager {
     next_exec: u64,
     /// 策略风控阶段（内嵌引擎适配器；None = 不启用，行为与历史版本一致）
     strategy: Option<Box<dyn PreTradeRisk>>,
+    /// 已启用网关的市场（下标同 [`crate::market_index`]）；未启用的市场申报即本地拒绝
+    enabled: [bool; 2],
 }
 
 impl OrderManager {
@@ -174,7 +176,14 @@ impl OrderManager {
             trades: Vec::new(),
             next_exec: 1,
             strategy: None,
+            enabled: [true, true],
         }
+    }
+
+    /// 设置已启用网关的市场；未启用的市场申报 fail-closed 本地拒绝（0x0013）。默认皆启用。
+    pub fn with_markets(&mut self, enabled: [bool; 2]) -> &mut Self {
+        self.enabled = enabled;
+        self
     }
 
     /// 挂载策略风控阶段（内嵌引擎；须在恢复重放前挂载以回灌引擎状态）。
@@ -381,6 +390,12 @@ impl OrderManager {
 
     /// 申报主流程。
     pub fn submit_order(&mut self, m: &NewOrderSingle) -> SubmitOutcome {
+        // ⓪ 市场门控：该市场没有网关时订单无处可去——fail-closed 本地拒绝。
+        // 先于限频：必拒的单不消耗令牌
+        if !self.enabled[crate::market_index(m.market.raw())] {
+            return self.local_reject(m, RiskReject::MarketNotConfigured.code());
+        }
+
         // ① ClOrdID 去重（幂等：重发同单不二次申报；键含市场）
         let okey = (m.market.raw(), m.cl_ord_id.get());
         if let Some(rec) = self.orders.get(&okey) {

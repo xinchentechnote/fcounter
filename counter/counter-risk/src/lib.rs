@@ -77,6 +77,8 @@ pub enum RiskReject {
     RiskBudgetExceeded,
     /// Kill-Switch 生效（引擎指令停新单）
     RiskHalted,
+    /// 市场未启用（进程未配置该市场的网关；订单无处可去，fail-closed）
+    MarketNotConfigured,
 }
 
 impl RiskReject {
@@ -93,6 +95,7 @@ impl RiskReject {
             RiskReject::RiskBlocked { .. } => 0x0006,
             RiskReject::RiskBudgetExceeded => 0x0007,
             RiskReject::RiskHalted => 0x0008,
+            RiskReject::MarketNotConfigured => 0x0013,
         }
     }
 }

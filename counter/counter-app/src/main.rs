@@ -189,6 +189,7 @@ fn main() {
 
     // 每个配置的网关节一根 gw 线程（idx = market_index：sse→0，szse→1）
     let mut gw_hdls = Vec::new();
+    let mut enabled = [false; 2];
     for gwc in &cfg.gws {
         let pin = match gwc.exchange.as_str() {
             "szse" => cfg.pin_gw_szse.or(cfg.pin_gw),
@@ -204,6 +205,7 @@ fn main() {
                 };
                 let addr = gwc.addr.clone();
                 let rings = Arc::clone(&rings);
+                enabled[1] = true;
                 gw_hdls.push(spawn_named("gw-szse", pin, move || {
                     gw_loop_szse(&addr, session_cfg, &rings, 1, &TERMINATION)
                 }));
@@ -222,12 +224,18 @@ fn main() {
                 };
                 let addr = gwc.addr.clone();
                 let rings = Arc::clone(&rings);
+                enabled[0] = true;
                 gw_hdls.push(spawn_named("gw-sse", pin, move || {
                     gw_loop_sse(&addr, session_cfg, td, &rings, 0, &TERMINATION)
                 }));
             }
         }
     }
+
+    // 市场门控：未配置网关的市场，申报 fail-closed 本地拒绝——
+    // 否则会被压入一根没有消费者的环：SDK 已收到受理、资金已冻结，订单却永不到达交易所，
+    // 堆满后 check-then-pop 的余量归零，整个申报入口卡死
+    om.with_markets(enabled);
 
     let core_hdl = spawn_named("core", cfg.pin_core, {
         let (rings, live, risk_live) = (

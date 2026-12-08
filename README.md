@@ -146,9 +146,9 @@ cp configs/counter.conf.example configs/counter.conf   # 按环境修改（该�
 * SDK 层 [fbsdk](https://github.com/xinchentechnote/fbsdk)（`fbsdk-rt` / `fbsdk-ffi`，tag `v0.3.0`，仅 `fbsdk-interop` 测试依赖）
 * 风控引擎 [omni-rt-engine](https://github.com/xinchentechnote/omni-rt-engine)（`rt-core` / `rt-engine-rules` / `rt-engine-state`，tag `v0.1.1`，仅 `counter-risk-adapter` 依赖）
 
-> fcp / fbsdk / omni-rt-engine 暂为私有仓库：本地构建走系统 git 凭证（`.cargo/config.toml` 的
-> `git-fetch-with-cli` 为配套项），CI 需对各仓只读的 fine-grained PAT 配为
-> secret `XC_READ_TOKEN`（注入步骤见 [.github/workflows/rust-ci.yml](.github/workflows/rust-ci.yml)）。
+> fcp / fbsdk 已开源，匿名即可克隆与构建；`omni-rt-engine` 仍为私有仓库，仅
+> `risk-engine` 构建形态需要（CI 经 secret `XC_READ_TOKEN` 注入，步骤见
+> [.github/workflows/rust-ci.yml](.github/workflows/rust-ci.yml)）。
 
 ```sh
 ./scripts/test.sh            # fmt / clippy / test（与 CI 同一套）

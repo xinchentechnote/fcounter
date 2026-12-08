@@ -21,13 +21,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # fcp / fbsdk / omni-rt-engine 为私有仓库（git tag 依赖），匿名拉取 404；
-      # XC_READ_TOKEN 为对各仓只读的 fine-grained PAT。
-      # 默认构建不内嵌风控引擎（不依赖 omni-rt-engine）；凭证仅供 risk-engine 形态使用。
-      - name: 配置私有仓库拉取凭证
+      # fcp / fbsdk 已开源（匿名可拉）；omni-rt-engine 仍私有，且 Cargo.lock 为
+      # risk-engine 形态生成（含 rt-core 条目）——冷缓存下默认构建也会 fetch 它，
+      # 故凭证仍需注入（Cargo.lock 变更为不含引擎后可移除本步骤）。
+      - name: 配置 omni-rt-engine 拉取凭证
         run: |
-          git config --global url."https://x-access-token:${{ secrets.XC_READ_TOKEN }}@github.com/xinchentechnote/fcp.git".insteadOf "https://github.com/xinchentechnote/fcp.git"
-          git config --global url."https://x-access-token:${{ secrets.XC_READ_TOKEN }}@github.com/xinchentechnote/fbsdk.git".insteadOf "https://github.com/xinchentechnote/fbsdk.git"
           git config --global url."https://x-access-token:${{ secrets.XC_READ_TOKEN }}@github.com/xinchentechnote/omni-rt-engine.git".insteadOf "https://github.com/xinchentechnote/omni-rt-engine.git"
 
       - uses: dtolnay/rust-toolchain@1.92

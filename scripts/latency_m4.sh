@@ -20,6 +20,23 @@ LAT_BURST="${LAT_BURST:-0}"
 LAT_CSV="${LAT_CSV:-/tmp/latency_m4.csv}"
 OUT="${OUT:-/tmp/latency_m4_report.txt}"
 
+# stop_pid <pid>：TERM → 等退出（最多 3s）→ 仍存活则 KILL 并提示。
+# 只发一次 TERM 而不等退出，遇到不响应 TERM 的进程就会遗留——柜台曾因单市场停机
+# 挂死而在本脚本跑完后满核自旋数日。
+stop_pid() {
+    [ -n "$1" ] || return 0
+    kill "$1" 2>/dev/null || return 0
+    i=0
+    while kill -0 "$1" 2>/dev/null && [ "$i" -lt 30 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if kill -0 "$1" 2>/dev/null; then
+        kill -9 "$1" 2>/dev/null || true
+        echo "pid $1 未在 3s 内响应 SIGTERM，已 SIGKILL" >&2
+    fi
+}
+
 EXCHANGE="${EXCHANGE:-sse}"
 APP_BIND="${APP_BIND:-127.0.0.1:9100}"
 APP_PID=""
@@ -52,14 +69,19 @@ cargo build --release -p counter-app -p fbsdk-interop --test latency_app
 echo "=== 2/5 清理并启动模拟器 ==="
 pkill -f 'exchange-simulator-rs --config' 2>/dev/null || true
 pkill -f 'target/release/counter-app' 2>/dev/null || true
-pkill -9 -f 'target/release/counter-app' 2>/dev/null || true
 sleep 0.3
+pkill -9 -f 'exchange-simulator-rs --config' 2>/dev/null || true
+pkill -9 -f 'target/release/counter-app' 2>/dev/null || true
 rm -f "$SIM_DATA"/wal.log "$SIM_DATA"/orders.jsonl
 rm -f "$WORK"/counter.wal
-(cd "$SIM_REPO" && nohup ./target/release/exchange-simulator-rs --config conf/config.toml \
-    > "$WORK/sim.log" 2>&1 & echo $! > "$WORK/sim.pid")
-SIM_PID=$(cat "$WORK/sim.pid")
-trap 'kill "${SIM_PID}" 2>/dev/null || true; [ -n "${APP_PID}" ] && kill "${APP_PID}" 2>/dev/null || true' EXIT
+# & 作用于整个「cd && exec」子壳，$! 即模拟器本身的 PID。此前写成
+# 「cd X && nohup sim … &」：& 绑定的是整条 && 列表，$! 拿到的是包着一层的子壳，
+# 杀掉它只会让模拟器变成孤儿继续运行（曾因此遗留满核自旋的进程数日）。
+(cd "$SIM_REPO" && exec nohup ./target/release/exchange-simulator-rs --config conf/config.toml \
+    > "$WORK/sim.log" 2>&1) &
+SIM_PID=$!
+echo "$SIM_PID" > "$WORK/sim.pid"
+trap 'stop_pid "${SIM_PID:-}"; stop_pid "${APP_PID:-}"' EXIT
 
 i=0
 while ! curl -sf "http://$SIM_HTTP/health" > /dev/null; do

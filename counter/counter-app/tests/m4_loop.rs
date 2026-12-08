@@ -543,6 +543,17 @@ fn m4_app_dual_market_loop() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 断言失败时也不遗留子进程：停机挂死的 counter-app 会满核自旋，而服务模式
+/// （duration_ms = 0）没有自终止，测试 panic 后它会一直跑到有人来杀。
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// 回归：SIGTERM 必须让进程优雅停机——单市场与双市场配置都要。
 ///
 /// 双市场改造后 core 的终局条件曾等待两个下标的排空旗；单市场配置下另一个下标没有
@@ -573,13 +584,15 @@ fn sigterm_graceful_shutdown_single_and_dual_market() {
         )
         .unwrap();
 
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_counter-app"))
-            .args(["--config", conf_path.to_str().unwrap()])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::fs::File::create(dir.join("app-stderr.log")).unwrap())
-            .spawn()
-            .expect("counter-app 启动");
-        let stdout = child.stdout.take().unwrap();
+        let mut child = KillOnDrop(
+            std::process::Command::new(env!("CARGO_BIN_EXE_counter-app"))
+                .args(["--config", conf_path.to_str().unwrap()])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::fs::File::create(dir.join("app-stderr.log")).unwrap())
+                .spawn()
+                .expect("counter-app 启动"),
+        );
+        let stdout = child.0.stdout.take().unwrap();
         let mut ready = false;
         for line in std::io::BufReader::new(stdout).lines() {
             if line.unwrap().starts_with("counter-app M4 启动") {
@@ -590,12 +603,12 @@ fn sigterm_graceful_shutdown_single_and_dual_market() {
         assert!(ready, "[{tag}] 未读到就绪行");
 
         // 安全性：只向本测试拉起、仍由 child 持有的子进程发送 SIGTERM
-        let rc = unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        let rc = unsafe { libc::kill(child.0.id() as i32, libc::SIGTERM) };
         assert_eq!(rc, 0, "[{tag}] SIGTERM 发送失败");
 
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let status = loop {
-            if let Some(st) = child.try_wait().expect("wait") {
+            if let Some(st) = child.0.try_wait().expect("wait") {
                 break st;
             }
             assert!(
@@ -647,13 +660,15 @@ fn m4_single_market_rejects_order_for_unconfigured_market() {
     )
     .unwrap();
 
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_counter-app"))
-        .args(["--config", conf_path.to_str().unwrap()])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::fs::File::create(dir.join("app-stderr.log")).unwrap())
-        .spawn()
-        .expect("counter-app 启动");
-    let stdout = child.stdout.take().unwrap();
+    let mut child = KillOnDrop(
+        std::process::Command::new(env!("CARGO_BIN_EXE_counter-app"))
+            .args(["--config", conf_path.to_str().unwrap()])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::fs::File::create(dir.join("app-stderr.log")).unwrap())
+            .spawn()
+            .expect("counter-app 启动"),
+    );
+    let stdout = child.0.stdout.take().unwrap();
     let mut ingress_addr = String::new();
     for line in std::io::BufReader::new(stdout).lines() {
         let line = line.unwrap();
@@ -738,8 +753,7 @@ fn m4_single_market_rejects_order_for_unconfigured_market() {
     );
 
     api.join();
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     mock.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
